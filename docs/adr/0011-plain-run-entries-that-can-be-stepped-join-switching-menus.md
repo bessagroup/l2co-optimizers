@@ -4,6 +4,13 @@ status: proposed
 
 # Plain-run entries that can be stepped join switching menus
 
+> **Amended by [ADR 0013](0013-trust-constr-as-a-jax-port.md).**
+> `trustconstr`, in the "solver-owned loop" group below, leaves it on a
+> task without a box: a JAX port that follows scipy rule for rule, under
+> the same name. The objection below to reimplementing a named baseline
+> is met by holding the port to scipy in tests rather than by keeping
+> scipy's code.
+
 A switching menu is the list of bare optimizers a meta-optimizer picks
 from at every generation: l2co's strategy wrapper, rl2co's environment
 and deployment wrappers, l2co_experiments' uniform-random floor. To be

@@ -4,7 +4,9 @@
 ``"cobyqa"``, ``"cobyla"``, ``"powell"``, ``"tnc"``, ``"trustkrylov"``
 and ``"trustconstr"`` hand a whole run to :func:`scipy.optimize.minimize`
 inside one host callback. ``"lbfgsb"`` and ``"slsqp"`` did too until
-ADR 0011 stepped them (``tests/test_scipy_stepped.py``). The properties
+ADR 0011 stepped them (``tests/test_scipy_stepped.py``);
+``"trustconstr"`` does only with a box (ADR 0013,
+``tests/test_trust_constr.py``). The properties
 checked:
 
 1. the wrapper is transparent -- its evaluations are the ones a direct
@@ -62,11 +64,11 @@ from l2co_optimizers._src.scipy_implementations import (
     SCIPY_OPTIMIZERS,
     ScipyUpdateClass,
     _scipy_update,
+    _trustconstr_whole_run_update,
     cobyla_update,
     cobyqa_update,
     powell_update,
     tnc_update,
-    trustconstr_update,
     trustkrylov_update,
 )
 
@@ -95,6 +97,9 @@ NATIVE_BOUNDS = (
     "trustconstr",
 )
 DIM = 3
+#: The entries whose registry factory is the whole-run driver on every
+#: task: "trustconstr" runs its JAX port when there is no box (ADR 0013).
+REGISTRY_WHOLE_RUN = tuple(n for n in NAMES if n != "trustconstr")
 
 
 def _wavy(x, **_):
@@ -102,7 +107,15 @@ def _wavy(x, **_):
 
 
 def _build(name, loss_fn=_wavy, dim=DIM, bounded=(None, None), **hp):
-    return optimizer_mapping(name)(
+    # The "trustconstr" entry runs a JAX port without a box (ADR 0013);
+    # scipy's trust-constr stays as its box path and its reference, and is
+    # tested here directly.
+    factory = (
+        _trustconstr_whole_run_update
+        if name == "trustconstr"
+        else optimizer_mapping(name)
+    )
+    return factory(
         **hp,
         **quadratic_problem(jnp.zeros(dim), loss_fn),
         opt_hash=7,
@@ -168,7 +181,6 @@ def _counting(loss_fn, calls):
         ("powell", powell_update),
         ("tnc", tnc_update),
         ("trustkrylov", trustkrylov_update),
-        ("trustconstr", trustconstr_update),
     ],
 )
 def test_registered_under_its_bare_name(name, factory):
@@ -724,7 +736,7 @@ def test_unknown_hyperparameters_are_rejected(name):
 #                                              8. what is refused, and how
 
 
-@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("name", REGISTRY_WHOLE_RUN)
 def test_stop_fn_raises(name):
     with pytest.raises(ValueError, match="stopping criterion"):
         optimizer_mapping(name)(
@@ -742,7 +754,7 @@ def test_has_no_single_step(name):
         update_class.step(None, None, {})
 
 
-@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("name", REGISTRY_WHOLE_RUN)
 def test_cannot_be_unpacked_into_switching_parts(name):
     with pytest.raises(ValueError, match="scipy minimiser"):
         optimizer_parts(

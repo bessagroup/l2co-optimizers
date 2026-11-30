@@ -18,7 +18,10 @@ those for trust-constr in ADR 0003, and those for COBYLA in ADR 0009.
 ``"slsqp"`` (ADR 0003) and ``"lbfgsb"`` (ADR 0006) ran here too until
 ADR 0011 stepped them one evaluation at a time
 (:mod:`~l2co_optimizers._src.scipy_stepped`, which reuses this module's
-loss and stopping tolerances). In brief:
+loss and stopping tolerances). ``"trustconstr"`` runs here only with a
+box, or with ``hessian="exact"`` on a stochastic loss; otherwise it is
+a JAX port (:mod:`~l2co_optimizers._src.trust_constr`, ADR 0013). In
+brief:
 
 * **One iteration is one evaluation.** Every call scipy makes to the
   objective -- the value, or value and gradient together -- is one
@@ -115,7 +118,6 @@ SCIPY_OPTIMIZERS: frozenset[str] = frozenset(
         "powell",
         "tnc",
         "trustkrylov",
-        "trustconstr",
     }
 )
 
@@ -1210,7 +1212,7 @@ def trustkrylov_update(
     )
 
 
-def trustconstr_update(
+def _trustconstr_whole_run_update(
     *,
     model: PyTree,
     loss_fn: LossFunction,
@@ -1223,7 +1225,11 @@ def trustconstr_update(
     initial_barrier_tolerance: float = 0.1,
     hessian: str = "bfgs",
 ) -> UpdateClass:
-    """Construct the ``UpdateClass`` behind ``optimizer="trustconstr"``.
+    """trust-constr run whole on the host-callback driver (ADR 0003).
+
+    The ``"trustconstr"`` entry runs this on a task with a box only;
+    without one it runs the JAX port (``trust_constr``, ADR 0013), and
+    the tests keep this as its reference.
 
     ``scipy.optimize.minimize(method="trust-constr")`` with scipy's
     default dense BFGS Hessian approximation, or with ``hessian="exact"``
@@ -1318,5 +1324,4 @@ scipy_mapping = {
     "powell": Partial(powell_update),
     "tnc": Partial(tnc_update),
     "trustkrylov": Partial(trustkrylov_update),
-    "trustconstr": Partial(trustconstr_update),
 }

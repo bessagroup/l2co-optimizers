@@ -4,6 +4,13 @@ status: proposed
 
 # Exact Hessians for `ipopt` and `trustconstr`
 
+> **Amended by [ADR 0013](0013-trust-constr-as-a-jax-port.md).**
+> On a task without a box, `trustconstr`'s exact Hessian is taken by its
+> JAX port, on a zero step at the point just evaluated, recorded and
+> billed as one entry as here. On the registry path it uses that step's
+> sample, so a stochastic loss keeps the driver, which uses the point's
+> own sample.
+
 `ipopt` and `trustconstr` run with quasi-Newton Hessians (ADR 0003).
 `ipopt` uses IPOPT's own limited-memory approximation; `trustconstr`
 uses scipy's dense BFGS. Both solvers can also use the loss's exact

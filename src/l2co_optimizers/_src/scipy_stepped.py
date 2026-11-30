@@ -844,6 +844,7 @@ def _stepped_update(
     opt_hash: int,
     bounded: tuple[float | None, float | None],
     stop_fn: StopFunction | None,
+    hessian_at: Callable[..., Array] | None = None,
 ) -> UpdateClass:
     """Wrap a stepped scipy ``transform`` into an ``UpdateClass``.
 
@@ -852,6 +853,10 @@ def _stepped_update(
     the gradient through the projection, the batch drawn by the run loop
     and the key split as ``new_key, eval_key`` -- and hands them to
     ``transform.update``. One step is one evaluation, billed 1.
+
+    With ``hessian_at(x, sample, key)``, ``update`` also gets
+    ``hessian_fn``, the exact Hessian on this step's sample and key, for
+    a transform that asks for one (trust-constr, ADR 0013).
     """
     read_fn, write_fn = build_transfer_fns(name, FAMILY_GRADIENT)
     switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
@@ -878,7 +883,12 @@ def _stepped_update(
         new_key, eval_key = jr.split(key)
         x = opt_state.x
         loss, grad = jax.value_and_grad(loss_at)(x, sample, eval_key)
-        _, opt_state = transform.update(grad, opt_state, x, value=loss)
+        extra = {}
+        if hessian_at is not None:
+            extra["hessian_fn"] = lambda x_: hessian_at(x_, sample, eval_key)
+        _, opt_state = transform.update(
+            grad, opt_state, x, value=loss, **extra
+        )
         history = OptHistory(
             loss=jnp.expand_dims(loss, 0),
             params=expand(unravel(jnp.clip(x, *bounded))),

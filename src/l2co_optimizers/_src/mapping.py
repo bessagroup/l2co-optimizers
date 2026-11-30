@@ -29,6 +29,7 @@ from l2co_optimizers._src.rbf_trust_region import rbf_trust_region_mapping
 from l2co_optimizers._src.scipy_implementations import scipy_mapping
 from l2co_optimizers._src.scipy_stepped import scipy_stepped_mapping
 from l2co_optimizers._src.shade import shade_mapping
+from l2co_optimizers._src.trust_constr import trust_constr_mapping
 from l2co_optimizers._src.turbo import turbo_mapping
 
 #                                                          Authorship & Credits
@@ -77,6 +78,7 @@ optimizers: dict[str, Callable[..., UpdateClass]] = {
         | optimistix_mapping
         | scipy_mapping
         | scipy_stepped_mapping
+        | trust_constr_mapping
         | ipopt_mapping
         | mlsl_mapping
     ).items()
