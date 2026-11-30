@@ -55,7 +55,13 @@ from l2co_optimizers._src.core.switch_ports import (
 from l2co_optimizers._src.core.typing import LossFunction
 from l2co_optimizers._src.core.utils import normalize_key
 from l2co_optimizers._src.evosax_implementations import normalized_evosax
-from l2co_optimizers._src.ipopt import IPOPT_OPTIMIZERS
+from l2co_optimizers._src.ipopt_port import (
+    IPOPT_PORT_OPTIMIZERS,
+    ipopt_transform,
+)
+from l2co_optimizers._src.ipopt_port import (
+    parts_hessian_fn as ipopt_parts_hessian_fn,
+)
 from l2co_optimizers._src.jde21 import jde21_mapping
 from l2co_optimizers._src.lbfgs import (
     DEFAULT_MAX_LINESEARCH_STEPS,
@@ -122,12 +128,11 @@ __all__ = [
 #: in a switching menu or an rl2co action. A caller assembling a menu from a
 #: configured suite leaves these out. ADR 0011 takes the steppable ones off
 #: this list in stages; the optimistix gradient solvers and scipy's
-#: L-BFGS-B are off it already, and trust-constr runs as a JAX port
-#: (ADR 0013).
+#: L-BFGS-B are off it already, and trust-constr and IPOPT run as JAX
+#: ports (ADRs 0013, 0014).
 PLAIN_RUN_OPTIMIZERS: frozenset[str] = (
     (OPTIMISTIX_OPTIMIZERS - frozenset(GRADIENT_SOLVERS))
     | SCIPY_OPTIMIZERS
-    | IPOPT_OPTIMIZERS
     | MLSL_OPTIMIZERS
     | frozenset(normalize_key(k) for k in nl_shade_rsp_mapping)
     | frozenset(normalize_key(k) for k in madde_mapping)
@@ -514,6 +519,26 @@ def optimizer_parts(
             switch_ports=switch_ports,
         )
 
+    if name in IPOPT_PORT_OPTIMIZERS:
+        # The JAX port of IPOPT (ADR 0014), unbounded like the stepped
+        # scipy entries; its exact Hessian as trust-constr's.
+        read_fn, write_fn = build_transfer_fns(
+            name, FAMILY_GRADIENT, hyperparams
+        )
+        switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
+        hessian_fn = None
+        if hyperparams.get("hessian", "limited-memory") == "exact":
+            hessian_fn = ipopt_parts_hessian_fn(model, loss_fn, pass_rng)
+        return GradientParts(
+            transform=ipopt_transform(**hyperparams, hessian_fn=hessian_fn),
+            name_hash=int(opt_step.hash),
+            max_fevals_per_step=None,
+            family=FAMILY_GRADIENT,
+            transfer_read_fn=read_fn,
+            transfer_write_fn=write_fn,
+            switch_ports=switch_ports,
+        )
+
     # --- Evosax / population-based -------------------------------------
     if name in normalized_evosax or name in l2co_native_evosax:
         algo_cls = normalized_evosax.get(name) or l2co_native_evosax[name]
@@ -816,15 +841,6 @@ def optimizer_parts(
             f"entry, not inside a switching menu (ADR 0002)."
         )
 
-    if name in IPOPT_OPTIMIZERS:
-        raise ValueError(
-            f"Optimizer {opt_step.optimizer!r} is IPOPT, which cannot be "
-            f"unpacked into parts: IPOPT owns the optimization loop and "
-            f"runs the whole budget inside one host callback, so there is "
-            f"no step to interleave with a switch. It runs only as a plain "
-            f"registry entry, not inside a switching menu (ADR 0003)."
-        )
-
     de_variants = {
         normalize_key(key): label
         for mapping, label in (
@@ -849,7 +865,8 @@ def optimizer_parts(
         f"normalized_optax_from_state, l2co_native_optax, "
         f"normalized_evosax, l2co_native_evosax, "
         f"RANDOM_SEARCH_OPTIMIZERS, GRADIENT_SOLVERS, "
-        f"STEPPED_SCIPY_TRANSFORMS and TRUST_CONSTR_OPTIMIZERS. "
+        f"STEPPED_SCIPY_TRANSFORMS, TRUST_CONSTR_OPTIMIZERS and "
+        f"IPOPT_PORT_OPTIMIZERS. "
         f"Note these are "
         f"narrower than the optimizer registry — an optimizer that "
         f"``optimizer_mapping`` resolves may still be missing here. "

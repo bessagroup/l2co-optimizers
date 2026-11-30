@@ -1,7 +1,10 @@
-"""Unit tests for the IPOPT registry entry (ADR 0003).
+"""Unit tests for IPOPT run whole through casadi (ADR 0003).
 
-``"ipopt"`` hands a whole run to IPOPT, through casadi, inside one host
-callback, reusing the scipy entries' driver (ADR 0002). The properties
+The ``"ipopt"`` entry runs this path on a task with a box (and with an
+exact Hessian on a stochastic loss); without a box it runs the JAX port,
+tested in ``test_ipopt_port.py`` against this path (ADR 0014). Here the
+casadi path is built directly. It hands a whole run to IPOPT inside one
+host callback, reusing the scipy entries' driver (ADR 0002). The properties
 checked are those of ``test_scipy.py``, plus two of IPOPT's own:
 
 1. the wrapper is transparent -- its evaluations are the ones a direct
@@ -13,8 +16,8 @@ checked are those of ``test_scipy.py``, plus two of IPOPT's own:
 4. after IPOPT stops, its final point is re-evaluated to the budget;
 5. every evaluated point lies in ``bounded``;
 6. the hyperparameters reach IPOPT;
-7. ``stop_fn`` raises, ``step`` raises, it does not unpack into switching
-   parts, and realizations run one at a time.
+7. ``stop_fn`` raises, ``step`` raises, and realizations run one at a
+   time.
 """
 
 #                                                                       Modules
@@ -28,20 +31,11 @@ import numpy as np
 import pytest
 
 # Local
-from l2co_optimizers import (
-    FAMILY_GRADIENT,
-    OptimizationStep,
-    optimizer_parts,
-)
+from l2co_optimizers import FAMILY_GRADIENT
 from l2co_optimizers._src.ipopt import (
     _IPOPT_TOL,
     _UNREACHABLE,
-    IPOPT_OPTIMIZERS,
-    ipopt_update,
-)
-from l2co_optimizers._src.mapping import (
-    optimizer_mapping,
-    optimizers,
+    _ipopt_whole_run_update,
 )
 from l2co_optimizers._src.scipy_implementations import (
     ScipyUpdateClass,
@@ -49,7 +43,6 @@ from l2co_optimizers._src.scipy_implementations import (
 
 from .test_scipy import (
     DIM,
-    _build,
     _counting,
     _losses,
     _run,
@@ -70,9 +63,16 @@ def _sphere(x, **_):
     return jnp.sum((x - 0.5) ** 2)
 
 
-def test_registered_under_its_bare_name():
-    assert "ipopt" in IPOPT_OPTIMIZERS
-    assert optimizers["ipopt"].func is ipopt_update
+def _build(name, loss_fn=_wavy, dim=DIM, bounded=(None, None), **hp):
+    """IPOPT's casadi path, whatever the box (``name`` is always ipopt)."""
+    assert name == "ipopt"
+    return _ipopt_whole_run_update(
+        **hp,
+        **quadratic_problem(jnp.zeros(dim), loss_fn),
+        opt_hash=7,
+        bounded=bounded,
+        stop_fn=None,
+    )
 
 
 # =============================================================================
@@ -336,7 +336,7 @@ def test_unknown_hyperparameters_are_rejected():
 
 def test_stop_fn_raises():
     with pytest.raises(ValueError, match="stopping criterion"):
-        optimizer_mapping("ipopt")(
+        _ipopt_whole_run_update(
             **quadratic_problem(jnp.zeros(DIM), _wavy),
             opt_hash=7,
             bounded=(None, None),
@@ -347,14 +347,6 @@ def test_stop_fn_raises():
 def test_has_no_single_step():
     with pytest.raises(NotImplementedError, match="owns the loop"):
         _build("ipopt").step(None, None, {})
-
-
-def test_cannot_be_unpacked_into_switching_parts():
-    with pytest.raises(ValueError, match="is IPOPT"):
-        optimizer_parts(
-            OptimizationStep(optimizer="ipopt"),
-            **quadratic_problem(jnp.zeros(DIM), _wavy),
-        )
 
 
 def test_runs_realizations_one_at_a_time_as_a_gradient_method():

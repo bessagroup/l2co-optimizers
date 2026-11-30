@@ -40,6 +40,7 @@ from l2co_optimizers import (
 )
 from l2co_optimizers._src.core.state_transfer import transfer_spec_for
 from l2co_optimizers._src.evosax_implementations import normalized_evosax
+from l2co_optimizers._src.ipopt_port import IPOPT_PORT_OPTIMIZERS
 from l2co_optimizers._src.lbfgs import stock_lbfgs
 from l2co_optimizers._src.mapping import optimizers as OPTIMIZER_REGISTRY
 from l2co_optimizers._src.optax_implementations import (
@@ -91,6 +92,7 @@ def _parts_registries() -> set[str]:
         | set(GRADIENT_SOLVERS)
         | set(STEPPED_SCIPY_TRANSFORMS)
         | set(TRUST_CONSTR_OPTIMIZERS)
+        | set(IPOPT_PORT_OPTIMIZERS)
     )
 
 

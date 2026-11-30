@@ -49,7 +49,6 @@ from typing import Any
 
 # Third-party
 import numpy as np
-from jax.tree_util import Partial
 from jaxtyping import PyTree
 
 # Local
@@ -292,7 +291,7 @@ def _ipopt_minimize(
 # =============================================================================
 
 
-def ipopt_update(
+def _ipopt_whole_run_update(
     *,
     model: PyTree,
     loss_fn: LossFunction,
@@ -304,7 +303,12 @@ def ipopt_update(
     limited_memory_max_history: int | None = None,
     mu_init: float = 0.1,
 ) -> UpdateClass:
-    """Construct the ``UpdateClass`` behind ``optimizer="ipopt"``.
+    """IPOPT run whole through casadi (ADR 0003).
+
+    The ``"ipopt"`` entry runs this on a task with a box, or with
+    ``hessian="exact"`` on a stochastic loss; otherwise it runs the JAX
+    port (``ipopt_port``, ADR 0014), and the tests keep this as its
+    reference.
 
     IPOPT, an interior-point method with a filter line search. By
     default it uses its limited-memory quasi-Newton Hessian: without a
@@ -387,6 +391,3 @@ def ipopt_update(
         stop_fn=stop_fn,
         with_hessian=exact,
     )
-
-
-ipopt_mapping = {"ipopt": Partial(ipopt_update)}

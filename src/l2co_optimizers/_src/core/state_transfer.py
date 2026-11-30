@@ -1512,6 +1512,9 @@ TRANSFER_OVERRIDES: dict[str, TransferSpec] = {
     # trust-constr's JAX port (ADR 0013): the same position. Its trust
     # radius restarts at ``initial_tr_radius`` after ``reset``.
     "trustconstr": TransferSpec(FAMILY_GRADIENT, "eval_step", "none"),
+    # IPOPT's JAX port (ADR 0014): the same position. Its quasi-Newton
+    # memory and Hessian perturbation restart after ``reset``.
+    "ipopt": TransferSpec(FAMILY_GRADIENT, "eval_step", "none"),
     # The mutation GAs. Each adapts against its *own stored* baseline on
     # the next generation -- MR15-GA's 1/5 rule reads ``state.fitness``
     # (``mr15_ga.py:96``), GESMR-GA ranks its std groups by
