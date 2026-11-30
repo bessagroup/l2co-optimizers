@@ -1,5 +1,12 @@
 # SLSQP, trust-constr and IPOPT run on the scipy host-callback driver
 
+> **Amended by [ADR 0014](0014-ipopt-as-a-jax-port.md).**
+> On a task without a box, `ipopt` no longer runs through casadi: a JAX
+> port of IPOPT's loop is stepped one evaluation at a time, so it can
+> sit in a switching menu. Its name, hash and hyperparameters are
+> unchanged. With a box, or `hessian="exact"` on a stochastic loss, it
+> still runs through casadi on this driver.
+
 > **Amended by [ADR 0013](0013-trust-constr-as-a-jax-port.md).**
 > On a task without a box, `trustconstr` no longer runs on the driver
 > described here: a JAX port of the same loop is stepped one evaluation

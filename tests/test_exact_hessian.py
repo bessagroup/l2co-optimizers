@@ -27,12 +27,14 @@ import scipy.optimize as so
 
 # Local
 from l2co_optimizers import BatchState, OptimizationStep
+from l2co_optimizers._src.ipopt import _ipopt_whole_run_update
 from l2co_optimizers._src.mapping import optimizer_mapping
 from l2co_optimizers._src.scipy_implementations import (
     _TRUSTCONSTR_GTOL,
     _TRUSTCONSTR_XTOL,
     _UNREACHABLE,
     _Driver,
+    _trustconstr_whole_run_update,
 )
 
 from .toy_problems import quadratic_problem
@@ -57,8 +59,25 @@ def _ellipsoid(x, **_):
     return jnp.sum(w * (x - 0.5) ** 2)
 
 
-def _build(name, loss_fn=_wavy, dim=DIM, bounded=None, pass_rng=False, **hp):
-    return optimizer_mapping(name)(
+#: The whole-run driver of each entry: the registry runs the JAX ports
+#: without a box (ADRs 0013, 0014).
+WHOLE_RUN = {
+    "ipopt": _ipopt_whole_run_update,
+    "trustconstr": _trustconstr_whole_run_update,
+}
+
+
+def _build(
+    name,
+    loss_fn=_wavy,
+    dim=DIM,
+    bounded=None,
+    pass_rng=False,
+    whole_run=False,
+    **hp,
+):
+    factory = WHOLE_RUN[name] if whole_run else optimizer_mapping(name)
+    return factory(
         **hp,
         **quadratic_problem(jnp.zeros(dim), loss_fn, pass_rng),
         opt_hash=1,
@@ -278,10 +297,10 @@ def test_evaluations_match_a_direct_run(name, direct):
     np.testing.assert_allclose(ours[:k], reference[:k], rtol=1e-6)
 
 
-# trustconstr's unbounded path is the JAX port (ADR 0013), not the
-# driver spied on here; tests/test_trust_constr.py holds it to the same
-# budget rule.
-@pytest.mark.parametrize("name", ["ipopt"])
+# The driver spied on here runs only with a box (or a stochastic loss) on
+# the registry path; the JAX ports are held to the same rule in
+# tests/test_trust_constr.py and tests/test_ipopt_port.py.
+@pytest.mark.parametrize("name", NAMES)
 def test_each_hessian_is_one_entry(monkeypatch, name):
     """Hessians and evaluations together fill the budget exactly."""
     counts = {"hessian": 0, "value_and_grad": 0}
@@ -294,7 +313,7 @@ def test_each_hessian_is_one_entry(monkeypatch, name):
 
         monkeypatch.setattr(_Driver, method, spy)
     n = 60
-    out = _run(_build(name, hessian="exact"), n)
+    out = _run(_build(name, hessian="exact", whole_run=True), n)
     assert counts["hessian"] > 0
     assert np.isfinite(_losses(out)).all()
     assert out[-1].output_min.shape == (n,)
@@ -460,9 +479,9 @@ def test_ipopt_default_history_still_reaches_ipopt(monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(ipopt_module, "_ipopt_minimize", spy)
-    _run(_build("ipopt"), 10)
-    _run(_build("ipopt", limited_memory_max_history=3), 10)
-    _run(_build("ipopt", hessian="exact"), 10)
+    _run(_build("ipopt", whole_run=True), 10)
+    _run(_build("ipopt", limited_memory_max_history=3, whole_run=True), 10)
+    _run(_build("ipopt", hessian="exact", whole_run=True), 10)
     assert seen == [
         ({"mu_init": 0.1, "limited_memory_max_history": 6}, False),
         ({"mu_init": 0.1, "limited_memory_max_history": 3}, False),

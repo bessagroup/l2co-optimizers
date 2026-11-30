@@ -68,8 +68,8 @@ The package ships ready-made `optimizers` config groups under `l2co_optimizers/c
 - **single-optimizer sweeps:** `adam`, `sepcmaes`, `lr_sweep_pde`;
 - **the optimistix minimisers at their defaults (`neldermead` plain runs only):** `optimistix`;
 - **the scipy minimisers at their defaults (plain runs only, except `lbfgsb`, `slsqp`, and `trustconstr` without a box):** `scipy`;
-- **IPOPT at its defaults (plain runs only):** `ipopt`;
-- **the solvers of modOpt's CUTEst benchmark, without SNOPT (`bfgs`, `lbfgsb`, `slsqp` and, without a box, `trustconstr` can also sit in a switching menu):** `modopt`;
+- **IPOPT at its defaults (plain runs only with a box):** `ipopt`;
+- **the solvers of modOpt's CUTEst benchmark, without SNOPT (without a box, every one can also sit in a switching menu):** `modopt`;
 - **the portfolios used across the L2CO studies:** `small`, `medium`, `standard`, `standard_no_stopping`, `all`;
 - **curated menus:** `headroom4`, `contrast`, `two_functions`, `gaussian_classification`, `pde`, `supercompressible`.
 

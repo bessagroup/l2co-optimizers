@@ -45,14 +45,12 @@ Rules worth knowing:
 # Standard
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 # Third-party
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import jax.random as jr
 import optax
 from jax import lax
 from jax.flatten_util import ravel_pytree
@@ -62,6 +60,13 @@ from jaxtyping import Array, Bool, Float, PyTree
 # Local
 from l2co_optimizers._src.core.typing import LossFunction, StopFunction
 from l2co_optimizers._src.core.update_class import UpdateClass
+from l2co_optimizers._src.exact_hessian import (
+    HessianFn,
+    checked_hessian,
+)
+from l2co_optimizers._src.exact_hessian import (
+    parts_hessian_fn as _parts_hessian_fn,
+)
 from l2co_optimizers._src.scipy_implementations import (
     _TRUSTCONSTR_XTOL,
     _loss_at,
@@ -93,27 +98,6 @@ _PENALTY_FACTOR = 0.3
 _PENALTY_EPS = 1e-16  # scipy floors the constraint reduction here
 _CG_TOL_FLOOR = 1e-25
 _BFGS_MIN_CURVATURE = 1e-8
-
-HessianFn = Callable[[Float[Array, " n"]], Float[Array, "n n"]]
-
-
-def _checked_hessian(loss_at: Callable[..., Array]) -> Callable[..., Array]:
-    """``jax.hessian(loss_at)``, refusing a loss JAX cannot twice
-    differentiate with ADR 0007's message, at trace time."""
-    hessian = jax.hessian(loss_at)
-
-    def hessian_at(*args: Any) -> Array:
-        try:
-            return hessian(*args)
-        except Exception as error:
-            raise ValueError(
-                "hessian='exact' takes jax.hessian of the loss, and this "
-                "loss cannot be differentiated twice. A loss computed "
-                "outside JAX must supply its own second derivatives "
-                f"(ADR 0007). JAX said: {error}"
-            ) from error
-
-    return hessian_at
 
 
 #                                                                     State
@@ -584,28 +568,10 @@ def trustconstr_transform(
 def parts_hessian_fn(
     model: PyTree, loss_fn: LossFunction, pass_rng: bool
 ) -> HessianFn:
-    """The exact Hessian for the parts path, from the loss it was built on.
-
-    The switching loop hands a gradient optimizer only the loss and
-    gradient, so the transform takes ``jax.hessian`` of the loss itself,
-    without a sample (ADR 0013). A stochastic loss is refused: its
-    Hessian would belong to another draw than the gradient.
-
-    Raises
-    ------
-    ValueError
-        If ``pass_rng`` is set.
-    """
-    if pass_rng:
-        raise ValueError(
-            "trustconstr with hessian='exact' cannot run on a stochastic "
-            "loss (pass_rng=True) inside a switching menu: its Hessian "
-            "would come from another draw than the loss and gradient "
-            "(ADR 0013)."
-        )
-    loss_at = _loss_at(model, loss_fn, False, (None, None))
-    key = jr.PRNGKey(0)  # unused: the loss takes no key
-    return _checked_hessian(lambda x: loss_at(x, {}, key))
+    """The exact Hessian for the parts path (see ``exact_hessian``)."""
+    return _parts_hessian_fn(
+        model, loss_fn, pass_rng, name="trustconstr", adr="ADR 0013"
+    )
 
 
 #                                                                 Factory
@@ -706,7 +672,7 @@ def trustconstr_update(
     )
     hessian_at = None
     if hessian == "exact":
-        hessian_at = _checked_hessian(
+        hessian_at = checked_hessian(
             _loss_at(model, loss_fn, pass_rng, bounded)
         )
     return _stepped_update(
