@@ -20,7 +20,7 @@ Each registry entry declares how far it can enforce constraints: `CONSTRAINTS_NO
 
 ### Per-library registries
 
-`optimizers` is the merge of one name -> factory dict per library. The ones l2co groups its plot categories by are exported on their own: `optax_mapping`, `normalized_evosax` (the normalized-name -> evosax class table), `normalized_optax_normal`, `lbfgs_mapping`, `shade_mapping`, `turbo_mapping` and `rbf_trust_region_mapping`. The optimistix minimisers (`bfgs`, `dfp`, `nonlinearcg`, `neldermead`) are reached by name only; their mapping stays private. They are plain-run entries: `optimizer_parts` refuses them, so they cannot sit in a switching menu ([ADR 0001](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0001-optimistix-minimisers-as-plain-run-entries.md)). The scipy minimisers (`cobyqa`, `cobyla`, `powell`, `tnc`, `trustkrylov`, `slsqp`, `trustconstr`) are the same: reached by name only, with a private mapping, and refused by `optimizer_parts`. They run their whole budget in one host callback, and `cobyqa`, `cobyla` and `powell` hold the `FAMILY_DERIVATIVE_FREE` family ([ADR 0002](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0002-scipy-minimisers-as-whole-run-callback-entries.md)). scipy's `lbfgsb` is reached by name only too, but it is stepped one evaluation at a time, so `optimizer_parts` unpacks it into `GradientParts` ([ADR 0011](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0011-plain-run-entries-that-can-be-stepped-join-switching-menus.md)).
+`optimizers` is the merge of one name -> factory dict per library. The ones l2co groups its plot categories by are exported on their own: `optax_mapping`, `normalized_evosax` (the normalized-name -> evosax class table), `normalized_optax_normal`, `lbfgs_mapping`, `shade_mapping`, `turbo_mapping` and `rbf_trust_region_mapping`. The optimistix minimisers (`bfgs`, `dfp`, `nonlinearcg`, `neldermead`) are reached by name only; their mapping stays private. They are plain-run entries: `optimizer_parts` refuses them, so they cannot sit in a switching menu ([ADR 0001](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0001-optimistix-minimisers-as-plain-run-entries.md)). The scipy minimisers (`cobyqa`, `cobyla`, `powell`, `tnc`, `trustkrylov`, `slsqp`, `trustconstr`) are the same: reached by name only, with a private mapping, and refused by `optimizer_parts`. They run their whole budget in one host callback, and `cobyqa`, `cobyla` and `powell` hold the `FAMILY_DERIVATIVE_FREE` family ([ADR 0002](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0002-scipy-minimisers-as-whole-run-callback-entries.md)). The differential-evolution variants `jde21` and `jde21_metabox` are reached by name only too; their mapping and classes stay private, and they need the `max_fevals` hyperparameter and a box to run. scipy's `lbfgsb` is reached by name only too, but it is stepped one evaluation at a time, so `optimizer_parts` unpacks it into `GradientParts` ([ADR 0011](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0011-plain-run-entries-that-can-be-stepped-join-switching-menus.md)).
 
 ## Running an optimizer
 
@@ -92,6 +92,10 @@ The run loop is a set of [`UpdateClass`](#l2co_optimizers.UpdateClass) methods (
 
 ::: l2co_optimizers.shade_update
 
+::: l2co_optimizers.nl_shade_rsp_update
+
+::: l2co_optimizers.nl_shade_rsp_metabox_update
+
 ## Optimizer parts
 
 What a loop that switches between optimizers drives directly. The
@@ -105,6 +109,18 @@ evaluation) lives in l2co (l2co ADR 0019).
 ::: l2co_optimizers.PopulationParts
 
 ::: l2co_optimizers.step_fevals
+
+## Warm-start hooks
+
+Per-optimizer hooks for a caller that hands curvature from `cmaes` to `bfgs` and back (the CMA-ES -> BFGS warm starts of trajectory-based selection and best single switch; issue #64). They act on one optimizer's state, between `init_fn` and the first step, and are not part of the `TransferBundle`, which carries scale only (ADR 0013). Matrices are in the raveled coordinates of the parameters. The hooks take any matrix: whether BFGS gets `C` or `sigma**2 * C` is the caller's choice (see `seed_inverse_hessian`).
+
+::: l2co_optimizers.seed_inverse_hessian
+
+::: l2co_optimizers.read_inverse_hessian
+
+::: l2co_optimizers.read_cmaes
+
+::: l2co_optimizers.seed_cmaes_covariance
 
 ## State transfer
 

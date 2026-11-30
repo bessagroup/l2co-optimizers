@@ -36,7 +36,7 @@ maintainers = [
 name = "l2co-optimizers"
 readme = "README.md"
 requires-python = ">= 3.12"
-version = "0.5.0"
+version = "0.6.0"
 
 [project.optional-dependencies]
 dev = [
@@ -76,7 +76,8 @@ markers = [
 testpaths = ["tests"]
 
 [tool.ruff]
-extend-exclude = [".venv-docker"]
+# tests/reference holds vendored third-party code, kept as published.
+extend-exclude = [".venv-docker", "tests/reference"]
 # Respect the excludes even when pre-commit passes file names explicitly.
 force-exclude = true
 line-length = 79
