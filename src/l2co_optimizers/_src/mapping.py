@@ -16,7 +16,7 @@ from l2co_optimizers._src.core.constraint_handling import (
 from l2co_optimizers._src.core.update_class import UpdateClass
 from l2co_optimizers._src.core.utils import normalize_key
 from l2co_optimizers._src.evosax_implementations import evosax_mapping
-from l2co_optimizers._src.ipopt import ipopt_mapping
+from l2co_optimizers._src.ipopt_port import ipopt_port_mapping
 from l2co_optimizers._src.jde21 import jde21_mapping
 from l2co_optimizers._src.lbfgs import lbfgs_mapping
 from l2co_optimizers._src.madde import madde_mapping
@@ -79,7 +79,7 @@ optimizers: dict[str, Callable[..., UpdateClass]] = {
         | scipy_mapping
         | scipy_stepped_mapping
         | trust_constr_mapping
-        | ipopt_mapping
+        | ipopt_port_mapping
         | mlsl_mapping
     ).items()
 }

@@ -4,6 +4,10 @@ status: proposed
 
 # Exact Hessians for `ipopt` and `trustconstr`
 
+> **Amended by [ADR 0014](0014-ipopt-as-a-jax-port.md).**
+> `ipopt`'s exact Hessian, on a task without a box, is taken by its JAX
+> port in the same way as `trustconstr`'s (ADR 0013).
+
 > **Amended by [ADR 0013](0013-trust-constr-as-a-jax-port.md).**
 > On a task without a box, `trustconstr`'s exact Hessian is taken by its
 > JAX port, on a zero step at the point just evaluated, recorded and

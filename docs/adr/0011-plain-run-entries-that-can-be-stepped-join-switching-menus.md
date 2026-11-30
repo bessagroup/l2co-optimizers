@@ -4,6 +4,10 @@ status: proposed
 
 # Plain-run entries that can be stepped join switching menus
 
+> **Amended by [ADR 0014](0014-ipopt-as-a-jax-port.md).**
+> `ipopt` leaves the "solver-owned loop" group on a task without a box,
+> as `trustconstr` did: a JAX port held to IPOPT in tests.
+
 > **Amended by [ADR 0013](0013-trust-constr-as-a-jax-port.md).**
 > `trustconstr`, in the "solver-owned loop" group below, leaves it on a
 > task without a box: a JAX port that follows scipy rule for rule, under
