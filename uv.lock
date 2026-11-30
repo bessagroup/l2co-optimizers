@@ -565,7 +565,7 @@ wheels = [
 
 [[package]]
 name = "f3dasm"
-version = "2.4.0"
+version = "2.4.1"
 source = { editable = "../f3dasm" }
 dependencies = [
     { name = "cloudpickle" },
@@ -598,13 +598,13 @@ requires-dist = [
     { name = "pandas", specifier = ">=2.0.3" },
     { name = "pathos", specifier = ">=0.3.4" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.4.0" },
-    { name = "pymdown-extensions", marker = "extra == 'docs'", specifier = ">=10.16.1" },
+    { name = "pymdown-extensions", marker = "extra == 'docs'", specifier = ">=10.16.1,<12" },
     { name = "pytest", marker = "extra == 'tests'", specifier = ">=8.4.1" },
     { name = "pytest-cov", marker = "extra == 'tests'", specifier = ">=6.2.1" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.14.10" },
     { name = "salib", specifier = ">=1.5.2" },
-    { name = "scipy", marker = "extra == 'all'", specifier = ">=1.10.1" },
-    { name = "scipy", marker = "extra == 'scipy'", specifier = ">=1.10.1" },
+    { name = "scipy", marker = "extra == 'all'", specifier = ">=1.15" },
+    { name = "scipy", marker = "extra == 'scipy'", specifier = ">=1.15" },
     { name = "xarray", specifier = ">=2023.1.0" },
 ]
 provides-extras = ["all", "dev", "docs", "figures", "scipy", "tests"]
@@ -973,7 +973,7 @@ wheels = [
 
 [[package]]
 name = "l2co-optimizers"
-version = "0.5.0"
+version = "0.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "casadi" },
