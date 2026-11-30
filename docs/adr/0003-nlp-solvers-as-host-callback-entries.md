@@ -6,6 +6,13 @@
 > at a time, so it can sit in a switching menu. Its name, hash and
 > hyperparameters are unchanged. With a box, or with `hessian="exact"`
 > on a stochastic loss, it still runs on this driver.
+>
+> **Amended by [ADR 0011](0011-plain-run-entries-that-can-be-stepped-join-switching-menus.md).**
+> `slsqp` no longer runs on the whole-run driver. It is stepped one
+> evaluation at a time (`_src/scipy_stepped.py`), so it can sit in a
+> switching menu and honours a `stop_fn`. Its name, hash, `ftol = 0`,
+> box handling and run rules below are unchanged. `ipopt` stays a
+> plain-run entry: IPOPT owns its loop.
 
 Three gradient-based nonlinear-programming (NLP) solvers join the registry
 as plain-run entries:
