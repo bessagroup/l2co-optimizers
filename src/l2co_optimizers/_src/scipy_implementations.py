@@ -115,7 +115,6 @@ SCIPY_OPTIMIZERS: frozenset[str] = frozenset(
         "tnc",
         "trustkrylov",
         "slsqp",
-        "trustconstr",
     }
 )
 
@@ -1265,7 +1264,7 @@ def slsqp_update(
     )
 
 
-def trustconstr_update(
+def _trustconstr_whole_run_update(
     *,
     model: PyTree,
     loss_fn: LossFunction,
@@ -1278,7 +1277,11 @@ def trustconstr_update(
     initial_barrier_tolerance: float = 0.1,
     hessian: str = "bfgs",
 ) -> UpdateClass:
-    """Construct the ``UpdateClass`` behind ``optimizer="trustconstr"``.
+    """trust-constr run whole on the host-callback driver (ADR 0003).
+
+    The ``"trustconstr"`` entry runs this on a task with a box only;
+    without one it runs the JAX port (``trust_constr``, ADR 0013), and
+    the tests keep this as its reference.
 
     ``scipy.optimize.minimize(method="trust-constr")`` with scipy's
     default dense BFGS Hessian approximation, or with ``hessian="exact"``
@@ -1374,5 +1377,4 @@ scipy_mapping = {
     "tnc": Partial(tnc_update),
     "trustkrylov": Partial(trustkrylov_update),
     "slsqp": Partial(slsqp_update),
-    "trustconstr": Partial(trustconstr_update),
 }

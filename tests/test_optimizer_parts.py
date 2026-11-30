@@ -53,6 +53,7 @@ from l2co_optimizers._src.optimizer_parts import (
 )
 from l2co_optimizers._src.random_search import RANDOM_SEARCH_OPTIMIZERS
 from l2co_optimizers._src.scipy_stepped import STEPPED_SCIPY_TRANSFORMS
+from l2co_optimizers._src.trust_constr import TRUST_CONSTR_OPTIMIZERS
 
 from .toy_problems import sphere_problem
 
@@ -89,6 +90,7 @@ def _parts_registries() -> set[str]:
         | set(RANDOM_SEARCH_OPTIMIZERS)
         | set(GRADIENT_SOLVERS)
         | set(STEPPED_SCIPY_TRANSFORMS)
+        | set(TRUST_CONSTR_OPTIMIZERS)
     )
 
 

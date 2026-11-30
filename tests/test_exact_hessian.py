@@ -278,7 +278,10 @@ def test_evaluations_match_a_direct_run(name, direct):
     np.testing.assert_allclose(ours[:k], reference[:k], rtol=1e-6)
 
 
-@pytest.mark.parametrize("name", NAMES)
+# trustconstr's unbounded path is the JAX port (ADR 0013), not the
+# driver spied on here; tests/test_trust_constr.py holds it to the same
+# budget rule.
+@pytest.mark.parametrize("name", ["ipopt"])
 def test_each_hessian_is_one_entry(monkeypatch, name):
     """Hessians and evaluations together fill the budget exactly."""
     counts = {"hessian": 0, "value_and_grad": 0}

@@ -1,5 +1,12 @@
 # SLSQP, trust-constr and IPOPT run on the scipy host-callback driver
 
+> **Amended by [ADR 0013](0013-trust-constr-as-a-jax-port.md).**
+> On a task without a box, `trustconstr` no longer runs on the driver
+> described here: a JAX port of the same loop is stepped one evaluation
+> at a time, so it can sit in a switching menu. Its name, hash and
+> hyperparameters are unchanged. With a box, or with `hessian="exact"`
+> on a stochastic loss, it still runs on this driver.
+
 Three gradient-based nonlinear-programming (NLP) solvers join the registry
 as plain-run entries:
 

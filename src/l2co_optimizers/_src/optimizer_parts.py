@@ -86,6 +86,11 @@ from l2co_optimizers._src.rbf_trust_region import RBFTrustRegion
 from l2co_optimizers._src.scipy_implementations import SCIPY_OPTIMIZERS
 from l2co_optimizers._src.scipy_stepped import STEPPED_SCIPY_TRANSFORMS
 from l2co_optimizers._src.shade import SHADE
+from l2co_optimizers._src.trust_constr import (
+    TRUST_CONSTR_OPTIMIZERS,
+    parts_hessian_fn,
+    trustconstr_transform,
+)
 from l2co_optimizers._src.turbo import TuRBO
 
 #                                                          Authorship & Credits
@@ -117,7 +122,8 @@ __all__ = [
 #: in a switching menu or an rl2co action. A caller assembling a menu from a
 #: configured suite leaves these out. ADR 0011 takes the steppable ones off
 #: this list in stages; the optimistix gradient solvers and scipy's
-#: L-BFGS-B are off it already.
+#: L-BFGS-B are off it already, and trust-constr runs as a JAX port
+#: (ADR 0013).
 PLAIN_RUN_OPTIMIZERS: frozenset[str] = (
     (OPTIMISTIX_OPTIMIZERS - frozenset(GRADIENT_SOLVERS))
     | SCIPY_OPTIMIZERS
@@ -484,6 +490,30 @@ def optimizer_parts(
             switch_ports=switch_ports,
         )
 
+    if name in TRUST_CONSTR_OPTIMIZERS:
+        # The JAX port of trust-constr (ADR 0013), unbounded like the
+        # stepped scipy entries. With an exact Hessian it takes
+        # jax.hessian of the loss it is built on: the loop hands it only
+        # the loss and gradient.
+        read_fn, write_fn = build_transfer_fns(
+            name, FAMILY_GRADIENT, hyperparams
+        )
+        switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
+        hessian_fn = None
+        if hyperparams.get("hessian", "bfgs") == "exact":
+            hessian_fn = parts_hessian_fn(model, loss_fn, pass_rng)
+        return GradientParts(
+            transform=trustconstr_transform(
+                **hyperparams, hessian_fn=hessian_fn
+            ),
+            name_hash=int(opt_step.hash),
+            max_fevals_per_step=None,
+            family=FAMILY_GRADIENT,
+            transfer_read_fn=read_fn,
+            transfer_write_fn=write_fn,
+            switch_ports=switch_ports,
+        )
+
     # --- Evosax / population-based -------------------------------------
     if name in normalized_evosax or name in l2co_native_evosax:
         algo_cls = normalized_evosax.get(name) or l2co_native_evosax[name]
@@ -818,8 +848,9 @@ def optimizer_parts(
         f"parts: it is absent from normalized_optax_normal, "
         f"normalized_optax_from_state, l2co_native_optax, "
         f"normalized_evosax, l2co_native_evosax, "
-        f"RANDOM_SEARCH_OPTIMIZERS, GRADIENT_SOLVERS and "
-        f"STEPPED_SCIPY_TRANSFORMS. Note these are "
+        f"RANDOM_SEARCH_OPTIMIZERS, GRADIENT_SOLVERS, "
+        f"STEPPED_SCIPY_TRANSFORMS and TRUST_CONSTR_OPTIMIZERS. "
+        f"Note these are "
         f"narrower than the optimizer registry — an optimizer that "
         f"``optimizer_mapping`` resolves may still be missing here. "
         f"Add it to the matching registry, or hand-build the switching "
