@@ -511,6 +511,45 @@ def test_failure_idles_at_the_best_point():
     np.testing.assert_array_equal(losses, reference)
 
 
+def _cliff_beyond(x, **_):
+    """``2 |x - 3|^2``, NaN past |x_i| = 2: the minimiser is out of reach."""
+    return 2.0 * jnp.sum((x - 3.0) ** 2) + 0.0 * jnp.sqrt(
+        2.0 - jnp.max(jnp.abs(x))
+    )
+
+
+def test_a_nan_trial_idles_at_the_best_point_not_forever():
+    """A finite trial whose loss is NaN leaves the ratio test undecided:
+    the radius and the iterate stay, so the next proposal is the same,
+    cached trial. The port used to judge it again and again inside one
+    step, forever (l2co-optimizers#80). Now the run idles at the best
+    point, as scipy's whole run does. Only the exact Hessian gets here:
+    with BFGS the NaN poisons the matrix and the next proposal is not
+    finite (``test_failure_idles_at_the_best_point``)."""
+    hp = {"initial_tr_radius": 50.0, "hessian": "exact"}
+    with jax.enable_x64(True):
+        # From the origin the first trial is the minimiser, (3, 3).
+        params = jnp.array([[0.0, 0.0]])
+        losses, _, fevals = _run_points(_cliff_beyond, 2, 20, params, **hp)
+        reference = _losses(
+            _run(
+                _build(
+                    _cliff_beyond,
+                    2,
+                    factory=_trustconstr_whole_run_update,
+                    **hp,
+                ),
+                20,
+                params,
+            )
+        )
+    np.testing.assert_array_equal(fevals, 1)
+    # x0, its Hessian, the NaN trial at (3, 3), then x0 to the budget.
+    assert np.isnan(losses[2])
+    np.testing.assert_array_equal(np.delete(losses, 2), losses[0])
+    np.testing.assert_array_equal(losses, reference)
+
+
 def test_honours_a_stopping_criterion():
     def below(history, state):
         return jnp.nanmin(history.loss) < 1e-3

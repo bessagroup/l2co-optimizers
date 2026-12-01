@@ -382,6 +382,12 @@ def _advance(st: TrustConstrState, exact: bool) -> TrustConstrState:
         x_trial = trial.xa + trial.d
         cached = jnp.all(x_trial == st.xe)
         judged, accepted = _judge(trial, x_trial, st.fe, st.ge)
+        # A cached trial whose loss is not finite leaves the ratio test
+        # undecided: the radius and the iterate stay, so the next pass
+        # would propose this same trial and loop here forever
+        # (l2co-optimizers#80). scipy's whole run ends there and idles at
+        # the best point, so the port does too, as for any failure.
+        undecided = cached & ~jnp.isfinite(st.fe)
         if exact:
             # An accepted cached trial: its Hessian is the next step.
             judged = eqx.tree_at(
@@ -403,9 +409,13 @@ def _advance(st: TrustConstrState, exact: bool) -> TrustConstrState:
         nxt = _select(
             stop,
             stopped,
-            _select(cached, judged, _select(failed, crashed, proposed)),
+            _select(
+                undecided,
+                crashed,
+                _select(cached, judged, _select(failed, crashed, proposed)),
+            ),
         )
-        return nxt, ~stop & again
+        return nxt, ~stop & ~undecided & again
 
     st, _ = lax.while_loop(cond, body, (st, jnp.array(True)))
     return st
