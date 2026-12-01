@@ -243,7 +243,9 @@ def test_exact_hessian_evaluates_ipopts_points(name, d):
         fn = FUNCS[name]
         reference, _ = _ipopt_points(fn, _x0(d), exact=True)
         ours, _ = _port_points(fn, _x0(d), "exact", n=len(reference))
-    np.testing.assert_allclose(ours, reference, rtol=0, atol=1e-8)
+    # rtol: on ill-conditioned cases platform rounding accumulates
+    # (rosenbrock-40 drifts ~1e-7 relative on macOS, #83).
+    np.testing.assert_allclose(ours, reference, rtol=1e-6, atol=1e-8)
 
 
 # =============================================================================
