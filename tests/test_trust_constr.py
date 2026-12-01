@@ -518,7 +518,7 @@ def _cliff_beyond(x, **_):
     )
 
 
-def test_a_nan_trial_is_re_evaluated_not_looped_on():
+def test_a_nan_trial_idles_at_the_best_point_not_forever():
     """A finite trial whose loss is NaN leaves the ratio test undecided:
     the radius and the iterate stay, so the next proposal is the same,
     cached trial. The port used to judge it again and again inside one
