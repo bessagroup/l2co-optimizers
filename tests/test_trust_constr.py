@@ -550,6 +550,40 @@ def test_a_nan_trial_idles_at_the_best_point_not_forever():
     np.testing.assert_array_equal(losses, reference)
 
 
+def _kink_at_origin(x, **_):
+    """``|x|^2`` plus ``0 * sum |x|^1.5``: finite loss and gradient at the
+    origin, but a Hessian that is not finite there (``|x|^-0.5``)."""
+    return jnp.sum(x**2) + 0.0 * jnp.sum(jnp.abs(x) ** 1.5)
+
+
+def test_a_non_finite_hessian_idles_at_the_best_point_not_forever():
+    """With a Hessian that is not finite at the iterate, the zero step's
+    predicted reduction is NaN (``inf * 0``), so the cached trial's ratio
+    is NaN although its loss is finite: neither accepted nor shrunk, it
+    was judged again and again inside one step, forever. A CUTEst SNAIL
+    run hit this at x ~ 1e-90, where the Hessian overflows. Now the run
+    idles at the best point, as scipy's whole run does once it stalls."""
+    hp = {"hessian": "exact"}
+    with jax.enable_x64(True):
+        params = jnp.array([[0.0, 0.0]])
+        losses, _, fevals = _run_points(_kink_at_origin, 2, 10, params, **hp)
+        reference = _losses(
+            _run(
+                _build(
+                    _kink_at_origin,
+                    2,
+                    factory=_trustconstr_whole_run_update,
+                    **hp,
+                ),
+                10,
+                params,
+            )
+        )
+    np.testing.assert_array_equal(fevals, 1)
+    np.testing.assert_array_equal(losses, 0.0)
+    np.testing.assert_array_equal(losses, reference)
+
+
 def test_honours_a_stopping_criterion():
     def below(history, state):
         return jnp.nanmin(history.loss) < 1e-3
