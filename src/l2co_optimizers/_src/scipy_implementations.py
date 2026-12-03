@@ -691,6 +691,13 @@ class ScipyUpdateClass(UpdateClass):
             jnp.full((n_iterations,), self.hash, dtype=int),
             jnp.ones((n_iterations,), dtype=int),
             jnp.ones((n_iterations,), dtype=int),
+            # No state between evaluations to read a scale from: an
+            # all-NaN series keeps the history's structure.
+            step_size=(
+                jnp.full_like(losses, jnp.nan)
+                if self.record_step_size
+                else None
+            ),
         )
         batch_state = eqx.tree_at(
             lambda b: (b.perm, b.pos), batch_state, (perm, pos)

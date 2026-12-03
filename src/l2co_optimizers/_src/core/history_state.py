@@ -67,6 +67,15 @@ class HistoryState(eqx.Module):
         the noise-free value). ``None`` (the default) means the task is
         noise-free, so ``output_min`` already is the noise-free value. Set
         by the run loop when the ``UpdateClass`` has a ``true_loss_fn``.
+    step_size : Float[Array, " n_iterations"] or None
+        The optimizer's search scale after each iteration, as its
+        ``transfer_read_fn`` reports it: the RMS per-coordinate standard
+        deviation for a sampler (for Sep-CMA-ES ``std * sqrt(mean(C))``,
+        not the bare ``std``), the RMS step length for a stepper. NaN
+        where the reader reports no confidence, where the optimizer has
+        no reader, and on a skipped iteration. ``None`` (the default)
+        means it was not recorded. Set by the run loop when the
+        ``UpdateClass`` has ``record_step_size``.
     """
 
     output_min: Float[Array, " n_iterations"]
@@ -77,6 +86,7 @@ class HistoryState(eqx.Module):
     iterations: Int[Array, " n_iterations"]
     cursor: Int[Array, ""]
     output_min_true: Float[Array, " n_iterations"] | None = None
+    step_size: Float[Array, " n_iterations"] | None = None
 
     @classmethod
     def init(cls, max_iterations: int) -> HistoryState:
@@ -161,6 +171,7 @@ class HistoryState(eqx.Module):
         fevals: Int[Array, " n_iterations"],
         iterations: Int[Array, " n_iterations"],
         output_min_true: Float[Array, " n_iterations"] | None = None,
+        step_size: Float[Array, " n_iterations"] | None = None,
     ) -> HistoryState:
         """Build a HistoryState from already-reduced per-iteration fields.
 
@@ -189,6 +200,9 @@ class HistoryState(eqx.Module):
         output_min_true : Float[Array, " n_iterations"] or None, optional
             Per-iteration lowest noise-free loss, for a noisy task. ``None``
             (the default) for a noise-free one.
+        step_size : Float[Array, " n_iterations"] or None, optional
+            Per-iteration search scale; see :attr:`step_size`. ``None``
+            (the default) when it is not recorded.
 
         Returns
         -------
@@ -204,6 +218,7 @@ class HistoryState(eqx.Module):
             iterations=iterations,
             cursor=jnp.array(output_min.shape[0], dtype=int),
             output_min_true=output_min_true,
+            step_size=step_size,
         )
 
     def add(self, other: HistoryState) -> HistoryState:
@@ -225,6 +240,9 @@ class HistoryState(eqx.Module):
         Once either does, a part without one contributes its observed
         ``output_min`` there: rl2co fills one history from several runs,
         and its episode's first entry has no noise-free value.
+
+        The step size follows the same rule, except that a part without
+        one contributes NaN: there is no observed value to stand in.
 
         Parameters
         ----------
@@ -254,6 +272,18 @@ class HistoryState(eqx.Module):
                 else other.output_min_true,
             )
 
+        if self.step_size is None and other.step_size is None:
+            step_size = None
+        else:
+            step_size = write(
+                jnp.full_like(self.output_min, jnp.nan)
+                if self.step_size is None
+                else self.step_size,
+                jnp.full_like(other.output_min, jnp.nan)
+                if other.step_size is None
+                else other.step_size,
+            )
+
         return HistoryState(
             output_min=write(self.output_min, other.output_min),
             output_mean=write(self.output_mean, other.output_mean),
@@ -263,4 +293,5 @@ class HistoryState(eqx.Module):
             iterations=write(self.iterations, other.iterations),
             cursor=cursor + other.output_min.shape[0],
             output_min_true=output_min_true,
+            step_size=step_size,
         )

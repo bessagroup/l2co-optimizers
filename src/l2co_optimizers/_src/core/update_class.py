@@ -37,6 +37,7 @@ from l2co_optimizers._src.core.batching import BatchState
 from l2co_optimizers._src.core.history_state import HistoryState
 from l2co_optimizers._src.core.opt_history import OptHistory, RecentHistory
 from l2co_optimizers._src.core.state_transfer import (
+    CONF_ABSENT,
     FAMILY_GRADIENT,
 )
 from l2co_optimizers._src.core.switch_ports import SwitchPorts
@@ -186,6 +187,13 @@ class UpdateClass(eqx.Module):
         sets it from the task's noise-free loss. For L-BFGS and other
         line-search entries the evaluated population is the accepted
         iterate, not every trial point.
+    record_step_size : bool
+        Whether :meth:`run` and :meth:`batch_run` record the search scale
+        after each step in ``HistoryState.step_size``, read from the
+        advanced state with :attr:`transfer_read_fn`. Off by default, so
+        a run's history keeps its structure. NaN where the reader reports
+        no confidence, where there is no reader, and on a skipped step.
+        Set it with :meth:`with_record_step_size`.
     """
 
     #: See the class docstring. A ``ClassVar`` annotation keeps this out
@@ -211,6 +219,7 @@ class UpdateClass(eqx.Module):
     true_loss_fn: Callable[[PyTree], Array] | None = eqx.field(
         static=True, default=None
     )
+    record_step_size: bool = eqx.field(static=True, default=False)
 
     def with_true_loss_fn(
         self, true_loss_fn: Callable[[PyTree], Array] | None
@@ -237,6 +246,44 @@ class UpdateClass(eqx.Module):
         new = copy.copy(self)
         object.__setattr__(new, "true_loss_fn", true_loss_fn)
         return new
+
+    def with_record_step_size(
+        self, record_step_size: bool = True
+    ) -> UpdateClass:
+        """A copy of this update class with ``record_step_size`` set.
+
+        Works for every subclass, as :meth:`with_true_loss_fn` does. The
+        original is unchanged.
+
+        Parameters
+        ----------
+        record_step_size : bool, optional
+            See :attr:`record_step_size`. Default ``True``.
+
+        Returns
+        -------
+        UpdateClass
+            A shallow copy of ``self`` with ``record_step_size`` set.
+        """
+        new = copy.copy(self)
+        object.__setattr__(new, "record_step_size", bool(record_step_size))
+        return new
+
+    def _step_size(self, opt_state: PyTree, entry: OptHistory) -> Array | None:
+        """This step's search scale, or ``None`` when it is not recorded.
+
+        Unbatched: ``opt_state`` is one realization's state after the
+        step, ``entry`` its history entry. NaN when the reader reports
+        :data:`CONF_ABSENT`, when there is no reader, and on a skipped
+        step (``entry.iterations == 0``).
+        """
+        if not self.record_step_size:
+            return None
+        if self.transfer_read_fn is None:
+            return jnp.array(jnp.nan, dtype=float)
+        sigma, conf = self.transfer_read_fn(opt_state)
+        known = (conf > CONF_ABSENT) & (entry.iterations > 0)
+        return jnp.where(known, jnp.asarray(sigma, dtype=float), jnp.nan)
 
     @property
     def fevals_bound(self) -> int:
@@ -437,6 +484,7 @@ class UpdateClass(eqx.Module):
             stats, cand_params, cand_loss = _reduce_entry(
                 entry, self.true_loss_fn
             )
+            stats = (*stats, self._step_size(new_carry[1], entry))
             best_params, best_loss = _update_best(
                 best_params, best_loss, cand_params, cand_loss
             )
@@ -472,7 +520,8 @@ class UpdateClass(eqx.Module):
 
         # Every step is recorded: the first step's evaluation of the
         # starting points is the first history entry. The seventh entry is
-        # None for a noise-free task (no ``true_loss_fn``).
+        # None for a noise-free task (no ``true_loss_fn``), the eighth
+        # without ``record_step_size``.
         history_state = HistoryState.from_reduced(*stats)
 
         return (
@@ -655,11 +704,20 @@ class UpdateClass(eqx.Module):
             lambda entry: _reduce_entry(entry, self.true_loss_fn)
         )
         update_best_batch = jax.vmap(_update_best)
+        step_size_batch = (
+            jax.vmap(self._step_size) if self.record_step_size else None
+        )
 
         def scan_step(carry_ext, xs):
             carry, best_params, best_loss, _eval = carry_ext
             new_carry, entry = self.batch_step(carry, xs, dataset)
             stats, cand_params, cand_loss = reduce_batch(entry)
+            stats = (
+                *stats,
+                None
+                if step_size_batch is None
+                else step_size_batch(new_carry[1], entry),
+            )
             best_params, best_loss = update_best_batch(
                 best_params, best_loss, cand_params, cand_loss
             )
@@ -693,7 +751,8 @@ class UpdateClass(eqx.Module):
         # canonical (n_iter,) fields. Every step is recorded, including the
         # first. This transpose is on scalar-per-step arrays, not the
         # (n, popsize, dim) trajectory the legacy swapaxes copied. The
-        # noise-free entry is None for a noise-free task and stays None.
+        # noise-free entry is None for a noise-free task and stays None,
+        # and so is the step size without ``record_step_size``.
         stats = tuple(
             None if s is None else jnp.swapaxes(s, 0, 1) for s in stats
         )

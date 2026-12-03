@@ -374,6 +374,13 @@ class RandomSearchUpdateClass(UpdateClass):
                     axis=1,
                 )
             ),
+            # Random search has no search scale (no ``transfer_read_fn``):
+            # an all-NaN series keeps the history's structure.
+            step_size=(
+                jnp.full((n_iterations,), jnp.nan, dtype=float)
+                if self.record_step_size
+                else None
+            ),
         )
 
         # Global best across all chunks (earliest chunk wins ties).
