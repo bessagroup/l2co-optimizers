@@ -108,6 +108,11 @@ TransferReadFunction = Callable[
 #: ``TransferBundle`` into an optimizer's own state.
 TransferWriteFunction = Callable[["TransferBundle", OptState], OptState]
 
+#: ``warm_start_read_fn(opt_state, x) -> (mean, diag_scale)`` -- reads the
+#: outgoing distribution's mean and its normalized diagonal shape, both in
+#: the structure of ``x`` (ADR 0015).
+WarmStartReadFunction = Callable[[OptState, PyTree], tuple[PyTree, PyTree]]
+
 #: ``loss_fn(model, **sample) -> loss`` for one (unbatched) model, or
 #: ``loss_fn(model, key=key, **sample)`` when ``pass_rng``. Scalar
 #: output; the ``vmapped_loss*`` helpers add the population axis.

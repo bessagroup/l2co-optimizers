@@ -192,6 +192,10 @@ def step_fevals(opt_state: OptaxState, new_opt_state: OptaxState) -> jax.Array:
     logical cost keeps single and batched runs reporting the same
     number.
 
+    A per-member state (``l2co_optimizers._src.lbfgs.per_member``) holds
+    one count and one cached value per member; the counts are summed,
+    so every member's trials are billed (ADR 0015).
+
     Parameters
     ----------
     opt_state : OptaxState
@@ -216,10 +220,12 @@ def step_fevals(opt_state: OptaxState, new_opt_state: OptaxState) -> jax.Array:
 
     cached_value = optax.tree.get(opt_state, "value")
     if cached_value is None:
-        return jnp.asarray(n_linesearch, dtype=int)
+        return jnp.sum(jnp.asarray(n_linesearch, dtype=int))
 
     recompute = jnp.isinf(cached_value) | jnp.isnan(cached_value)
-    return jnp.asarray(n_linesearch, dtype=int) + recompute.astype(int)
+    return jnp.sum(jnp.asarray(n_linesearch, dtype=int)) + jnp.sum(
+        recompute.astype(int)
+    )
 
 
 def optax_extra_kwargs_fn(

@@ -39,6 +39,7 @@ from l2co_optimizers._src.core.opt_history import OptHistory, RecentHistory
 from l2co_optimizers._src.core.state_transfer import (
     CONF_ABSENT,
     FAMILY_GRADIENT,
+    read_warm_start_absent,
 )
 from l2co_optimizers._src.core.switch_ports import SwitchPorts
 from l2co_optimizers._src.core.typing import (
@@ -50,6 +51,7 @@ from l2co_optimizers._src.core.typing import (
     StopFunction,
     TransferReadFunction,
     TransferWriteFunction,
+    WarmStartReadFunction,
 )
 
 #                                                          Authorship & Credits
@@ -166,6 +168,15 @@ class UpdateClass(eqx.Module):
         (:class:`~l2co_optimizers._src.core.switch_ports.SwitchPorts`,
         ADR 0012). Set by every factory of a switchable optimizer;
         ``None`` only for a hand-constructed ``UpdateClass``.
+    warm_start_read_fn : WarmStartReadFunction
+        ``warm_start_read_fn(opt_state, x) -> (mean, diag_scale)`` -- the
+        outgoing distribution's mean and the square root of its diagonal
+        covariance, normalized to RMS 1, both in the structure of ``x``,
+        for :class:`~l2co_optimizers._src.core.state_transfer.TransferBundle`
+        (ADR 0015). The distribution ESs' factories set it; every other
+        optimizer keeps the default,
+        :func:`~l2co_optimizers._src.core.state_transfer.read_warm_start_absent`
+        (NaN and ones).
     sequential_realizations : bool
         Class-level marker (not a field): whether a multi-realization
         run must execute one realization at a time rather than with all
@@ -216,6 +227,9 @@ class UpdateClass(eqx.Module):
         static=True, default=None
     )
     switch_ports: SwitchPorts | None = eqx.field(static=True, default=None)
+    warm_start_read_fn: WarmStartReadFunction = eqx.field(
+        static=True, default=read_warm_start_absent
+    )
     true_loss_fn: Callable[[PyTree], Array] | None = eqx.field(
         static=True, default=None
     )

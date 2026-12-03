@@ -83,6 +83,8 @@ from l2co_optimizers._src.core.state_transfer import (
     FAMILY_POPULATION,
     TransferBundle,
     build_transfer_fns,
+    build_warm_start_reader,
+    read_warm_start_absent,
 )
 from l2co_optimizers._src.core.switch_ports import (
     Shape,
@@ -103,6 +105,7 @@ from l2co_optimizers._src.core.typing import (
     StopFunction,
     TransferReadFunction,
     TransferWriteFunction,
+    WarmStartReadFunction,
 )
 from l2co_optimizers._src.core.update_class import (
     RunResult,
@@ -114,7 +117,7 @@ from l2co_optimizers._src.evosax_implementations import (
     read_cmaes,
     seed_cmaes_covariance,
 )
-from l2co_optimizers._src.lbfgs import lbfgs_mapping
+from l2co_optimizers._src.lbfgs import lbfgs_mapping, write_first_step
 from l2co_optimizers._src.mapping import (
     constraint_handling,
     optimizer_mapping,
@@ -193,10 +196,12 @@ __all__ = [
     "TransferReadFunction",
     "TransferWriteFunction",
     "UpdateClass",
+    "WarmStartReadFunction",
     "batch_evaluate",
     "batch_reset",
     "build_switch_ports",
     "build_transfer_fns",
+    "build_warm_start_reader",
     "constraint_handling",
     "constant_sampling",
     "count_parameters",
@@ -219,6 +224,7 @@ __all__ = [
     "random_sampling",
     "read_cmaes",
     "read_inverse_hessian",
+    "read_warm_start_absent",
     "relative_normal_sampling",
     "rbf_trust_region_mapping",
     "register_optimizer",
@@ -236,5 +242,6 @@ __all__ = [
     "vmapped_loss_and_grad",
     "vmapped_loss_and_grad_with_rng",
     "vmapped_loss_with_rng",
+    "write_first_step",
     "xavier_sampling",
 ]
