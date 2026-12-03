@@ -122,6 +122,16 @@ Per-optimizer hooks for a caller that hands curvature from `cmaes` to `bfgs` and
 
 ::: l2co_optimizers.seed_cmaes_covariance
 
+### Warm starts for a switch into L-BFGS
+
+The optimizer half of l2co ADR 0030's warm-start variants ([ADR 0015](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0015-warm-start-parts-for-a-switch-into-lbfgs.md)). A warm-start reader fills the bundle's `mean` and `diag_scale`. `write_first_step` sets the next L-BFGS step after a reset. `lbfgs` with `popsize` `m > 1` runs `m` independent L-BFGS runs, on both construction paths.
+
+::: l2co_optimizers.build_warm_start_reader
+
+::: l2co_optimizers.read_warm_start_absent
+
+::: l2co_optimizers.write_first_step
+
 ## State transfer
 
 ::: l2co_optimizers.TransferBundle

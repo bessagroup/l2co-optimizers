@@ -46,6 +46,8 @@ from l2co_optimizers._src.core.state_transfer import (
     FAMILY_GRADIENT,
     FAMILY_POPULATION,
     build_transfer_fns,
+    build_warm_start_reader,
+    read_warm_start_absent,
     transfer_spec_for,
 )
 from l2co_optimizers._src.core.switch_ports import (
@@ -65,6 +67,7 @@ from l2co_optimizers._src.ipopt_port import (
 from l2co_optimizers._src.jde21 import jde21_mapping
 from l2co_optimizers._src.lbfgs import (
     DEFAULT_MAX_LINESEARCH_STEPS,
+    per_member,
     stock_lbfgs,
 )
 from l2co_optimizers._src.madde import madde_mapping
@@ -164,6 +167,11 @@ l2co_native_optax: dict[str, Callable[..., optax.GradientTransformation]] = {
     "lbfgs": stock_lbfgs,
 }
 
+# Gradient transforms that run one state per member when built with
+# ``popsize`` m > 1 (:func:`~l2co_optimizers._src.lbfgs.per_member`, ADR
+# 0015): the ``top_m`` warm start's parallel L-BFGS runs.
+PER_MEMBER_OPTAX: frozenset[str] = frozenset({"lbfgs"})
+
 # Gradient transforms that spend more than one evaluation per step, keyed
 # as in the registry, mapping their hyperparameters to the worst case.
 # A line search evaluates the objective once per trial, so its cost is
@@ -219,11 +227,20 @@ class GradientParts(eqx.Module):
     transfer_write_fn : Callable
         ``transfer_write_fn(bundle, opt_state) -> opt_state``.
     popsize : int
-        Always ``1``.
+        ``1``, except for ``lbfgs`` built with ``popsize`` ``m > 1``:
+        then ``transform`` is :func:`~l2co_optimizers._src.lbfgs.per_member`
+        L-BFGS, which takes ``params``, ``value`` and ``grad`` with a
+        leading axis of ``m`` and runs one state and one line search per
+        member (ADR 0015).
     switch_ports : SwitchPorts or None
         Built by
         :func:`~l2co_optimizers._src.core.switch_ports.build_switch_ports`,
         exactly as the ``UpdateClass`` factory does (ADR 0012).
+    warm_start_read_fn : Callable
+        ``warm_start_read_fn(opt_state, x) -> (mean, diag_scale)``; a
+        gradient optimizer has neither, so always
+        :func:`~l2co_optimizers._src.core.state_transfer.read_warm_start_absent`
+        (ADR 0015).
     """
 
     transform: optax.GradientTransformation = eqx.field(static=True)
@@ -234,6 +251,9 @@ class GradientParts(eqx.Module):
     transfer_write_fn: Callable = eqx.field(static=True)
     popsize: int = eqx.field(static=True, default=1)
     switch_ports: SwitchPorts | None = eqx.field(static=True, default=None)
+    warm_start_read_fn: Callable = eqx.field(
+        static=True, default=read_warm_start_absent
+    )
 
 
 class PopulationParts(eqx.Module):
@@ -271,6 +291,11 @@ class PopulationParts(eqx.Module):
         Built by
         :func:`~l2co_optimizers._src.core.switch_ports.build_switch_ports`,
         exactly as the ``UpdateClass`` factory does (ADR 0012).
+    warm_start_read_fn : Callable
+        ``warm_start_read_fn(opt_state, x) -> (mean, diag_scale)``, built
+        by
+        :func:`~l2co_optimizers._src.core.state_transfer.build_warm_start_reader`
+        exactly as the ``UpdateClass`` factory does (ADR 0015).
     """
 
     init_fn: Callable = eqx.field(static=True)
@@ -283,6 +308,9 @@ class PopulationParts(eqx.Module):
     transfer_write_fn: Callable = eqx.field(static=True)
     own_ask: bool = eqx.field(static=True, default=False)
     switch_ports: SwitchPorts | None = eqx.field(static=True, default=None)
+    warm_start_read_fn: Callable = eqx.field(
+        static=True, default=read_warm_start_absent
+    )
 
 
 #                                                                  Resolution
@@ -438,6 +466,12 @@ def optimizer_parts(
         )
         transform = optax_cls(**hyperparams)
         bound_fn = LINESEARCH_FEVAL_BOUND.get(name)
+        # L-BFGS with ``popsize`` m > 1 is m independent runs, one state
+        # and one line search each (ADR 0015); every other gradient
+        # transform keeps one state and a population of one.
+        members = popsize if name in PER_MEMBER_OPTAX and popsize > 1 else 1
+        if members > 1:
+            transform = per_member(transform)
         # Same builder the ``UpdateClass`` path calls, from the same
         # hyperparameters, so a deployed policy reads and writes scale
         # exactly as the training environment did.
@@ -449,11 +483,12 @@ def optimizer_parts(
             transform=transform,
             name_hash=int(opt_step.hash),
             max_fevals_per_step=(
-                None if bound_fn is None else bound_fn(hyperparams)
+                None if bound_fn is None else members * bound_fn(hyperparams)
             ),
             family=FAMILY_GRADIENT,
             transfer_read_fn=read_fn,
             transfer_write_fn=write_fn,
+            popsize=members,
             switch_ports=switch_ports,
         )
 
@@ -700,6 +735,11 @@ def optimizer_parts(
             ravel_fn=(algo._ravel_solution if is_distribution_based else None),
         )
         switch_ports = build_switch_ports(name, family, es_params)
+        warm_start_read_fn = build_warm_start_reader(
+            name,
+            family,
+            algo._unravel_solution if is_distribution_based else None,
+        )
         return PopulationParts(
             init_fn=init_fn,
             ask_fn=ask_fn,
@@ -711,6 +751,7 @@ def optimizer_parts(
             transfer_write_fn=write_fn,
             switch_ports=switch_ports,
             own_ask=spec.own_ask,
+            warm_start_read_fn=warm_start_read_fn,
         )
 
     # --- Random search -------------------------------------------------

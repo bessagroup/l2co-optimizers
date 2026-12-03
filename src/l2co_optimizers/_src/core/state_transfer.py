@@ -34,6 +34,12 @@ orders of magnitude (``rprop`` at ``learning_rate=1e-3`` against an ES at
 ``std_init=1.0``). Shape and direction are deliberately absent; see
 ``l2co ADR 0013``.
 
+Two fields serve the warm starts of a switch into L-BFGS only (l2co ADR
+0030, ADR 0015): the outgoing distribution's ``mean`` and its diagonal
+shape ``diag_scale``. A separate warm-start reader fills them
+(:func:`build_warm_start_reader`), and no writer here reads them, so the
+general handshake still carries no shape.
+
 The governing principle for writes is that **scale goes stale and shape
 does not**. An optimizer that has not run for many generations holds a
 ``std`` that is wrong about the current search, but its *relative*
@@ -115,6 +121,8 @@ __all__ = [
     "TransferBundle",
     "TransferSpec",
     "build_transfer_fns",
+    "build_warm_start_reader",
+    "read_warm_start_absent",
     "transfer_spec_for",
 ]
 
@@ -211,6 +219,18 @@ class TransferBundle(eqx.Module):
         This is a runtime value rather than a static flag because the
         caller's predicate is traced (it compares the bundle's loss
         against the incoming optimizer's own best).
+    mean : PyTree
+        The outgoing search distribution's mean, with the structure of
+        ``x``. NaN when the outgoing optimizer has no mean, which is the
+        default: l2co's ``warm_start_point`` reads a non-finite mean as
+        "no mean" and falls back to ``x``. Filled by a warm-start reader
+        (:func:`build_warm_start_reader`, ADR 0015).
+    diag_scale : PyTree
+        The square root of the outgoing diagonal covariance, normalized
+        to RMS 1, with the structure of ``x``. All ones when the
+        outgoing optimizer has none, which is the default. Only the
+        ``diag_step`` warm start reads it: the general handshake carries
+        no shape (``l2co ADR 0013``), and no writer here reads it.
     """
 
     x: PyTree
@@ -220,6 +240,22 @@ class TransferBundle(eqx.Module):
     moves_iterate: Bool[Array, ""] = eqx.field(
         default_factory=lambda: jnp.asarray(True)
     )
+    mean: PyTree = None
+    diag_scale: PyTree = None
+
+    def __post_init__(self) -> None:
+        """Fill an omitted ``mean`` with NaN and ``diag_scale`` with ones.
+
+        A caller that knows nothing about the warm-start fields builds a
+        bundle as before and gets the "absent" values, in the structure
+        of ``x``, so every branch of a ``lax.switch`` agrees on layout.
+        """
+        if self.mean is None or self.diag_scale is None:
+            absent_mean, absent_diag = read_warm_start_absent(None, self.x)
+            if self.mean is None:
+                self.mean = absent_mean
+            if self.diag_scale is None:
+                self.diag_scale = absent_diag
 
     @classmethod
     def absent(cls, x: PyTree, f: Float[Array, ""]) -> TransferBundle:
@@ -268,14 +304,14 @@ def _rms(x: PyTree) -> Array:
     return jnp.sqrt(jnp.nanmean(squares))
 
 
-def _shape_factor_sq(opt_state: PyTree) -> tuple[Array, float]:
+def _diag_variance_factor(opt_state: PyTree) -> tuple[Array, float]:
     """Per-coordinate variance factor implied by an ES's shape fields.
 
     An evosax distribution-based algorithm samples
     ``x = mean + std * T(z)`` for some shape transform ``T`` held in the
-    state. The RMS per-coordinate standard deviation is therefore
-    ``std * sqrt(mean(diag(T Tᵀ)))``, and this returns that
-    ``mean(diag(T Tᵀ))`` together with the confidence it deserves.
+    state. The diagonal of its covariance is therefore
+    ``std² * diag(T Tᵀ)``, and this returns that ``diag(T Tᵀ)``, raveled,
+    together with the confidence it deserves.
 
     Recognised, each verified against the algorithm's ``_ask``:
 
@@ -301,22 +337,23 @@ def _shape_factor_sq(opt_state: PyTree) -> tuple[Array, float]:
     Returns
     -------
     tuple[Array, float]
-        ``(factor_sq, confidence)``.
+        ``(factor, confidence)``. ``factor`` is one value per coordinate,
+        or the scalar ``1.0`` for an identity or unrecognised transform.
     """
     D = getattr(opt_state, "D", None)
     v = getattr(opt_state, "v", None)
     if D is not None and v is not None:
         D = jnp.asarray(D, dtype=float)
         v = jnp.asarray(v, dtype=float)
-        return jnp.nanmean(jnp.square(D) * (1.0 + jnp.square(v))), CONF_EXACT
+        return jnp.square(D) * (1.0 + jnp.square(v)), CONF_EXACT
 
     C = getattr(opt_state, "C", None)
     if C is not None:
         C = jnp.asarray(C, dtype=float)
         if C.ndim == 1:
-            return jnp.nanmean(C), CONF_EXACT
+            return C, CONF_EXACT
         if C.ndim == 2:
-            return jnp.nanmean(jnp.diagonal(C)), CONF_EXACT
+            return jnp.diagonal(C), CONF_EXACT
 
     # No shape field at all: the transform is the identity and ``std``
     # already carries the whole per-coordinate scale.
@@ -327,6 +364,28 @@ def _shape_factor_sq(opt_state: PyTree) -> tuple[Array, float]:
         return jnp.asarray(1.0), CONF_EXACT
 
     return jnp.asarray(1.0), CONF_ESTIMATED
+
+
+def _shape_factor_sq(opt_state: PyTree) -> tuple[Array, float]:
+    """Mean per-coordinate variance factor of an ES's shape fields.
+
+    The RMS per-coordinate standard deviation of a distribution ES is
+    ``std * sqrt(mean(diag(T Tᵀ)))``; this returns that
+    ``mean(diag(T Tᵀ))`` with its confidence. See
+    :func:`_diag_variance_factor` for the fields read.
+
+    Parameters
+    ----------
+    opt_state : PyTree
+        The algorithm's own state.
+
+    Returns
+    -------
+    tuple[Array, float]
+        ``(factor_sq, confidence)``.
+    """
+    factor, conf = _diag_variance_factor(opt_state)
+    return jnp.nanmean(factor), conf
 
 
 def read_sigma_distribution(opt_state: PyTree) -> tuple[Array, Array]:
@@ -1357,6 +1416,159 @@ def write_none(bundle: TransferBundle, opt_state: PyTree) -> PyTree:
     """
     del bundle
     return opt_state
+
+
+#                                                        Warm-start readers
+# =============================================================================
+
+
+def _float_like(leaf: Array) -> jnp.dtype:
+    """The float dtype a bundle field takes for one leaf of ``x``."""
+    dtype = jnp.result_type(leaf)
+    return (
+        dtype if jnp.issubdtype(dtype, jnp.inexact) else jnp.result_type(float)
+    )
+
+
+def read_warm_start_absent(
+    opt_state: PyTree, x: PyTree
+) -> tuple[PyTree, PyTree]:
+    """Report no mean and no diagonal shape, in the structure of ``x``.
+
+    The warm-start reader of every optimizer that is not a distribution
+    ES (ADR 0015).
+
+    Parameters
+    ----------
+    opt_state : PyTree
+        Ignored.
+    x : PyTree
+        One solution; gives the structure, shapes and dtypes.
+
+    Returns
+    -------
+    tuple[PyTree, PyTree]
+        ``(mean, diag_scale)``: all NaN and all ones.
+    """
+    del opt_state
+    mean = jax.tree.map(
+        lambda leaf: jnp.full(jnp.shape(leaf), jnp.nan, _float_like(leaf)), x
+    )
+    diag_scale = jax.tree.map(
+        lambda leaf: jnp.ones(jnp.shape(leaf), _float_like(leaf)), x
+    )
+    return mean, diag_scale
+
+
+def _diag_scale_flat(opt_state: PyTree, num_dims: int) -> Array:
+    """Square root of an ES's diagonal covariance, normalized to RMS 1.
+
+    ``|std| * sqrt(diag(T Tᵀ))`` per coordinate, from
+    :func:`_diag_variance_factor`, divided by its RMS: Sep-CMA-ES gives
+    ``sqrt(C)``, CMA-ES ``sqrt(diag C)``, CR-FM-NES
+    ``D * sqrt(1 + v²)``, SNES its per-coordinate ``std``. All ones when
+    the transform is not recognised (``M``, ``B``), when the state has no
+    ``std``, and when any value is not finite or the RMS is zero.
+    """
+    ones = jnp.ones(num_dims)
+    std = getattr(opt_state, "std", None)
+    if std is None:
+        return ones
+    factor, conf = _diag_variance_factor(opt_state)
+    if conf != CONF_EXACT:
+        return ones
+    widths = jnp.abs(jnp.asarray(std, dtype=float)) * jnp.sqrt(
+        jnp.asarray(factor, dtype=float)
+    )
+    widths = jnp.broadcast_to(jnp.ravel(widths), (num_dims,))
+    rms = jnp.sqrt(jnp.mean(jnp.square(widths)))
+    usable = jnp.all(jnp.isfinite(widths)) & jnp.isfinite(rms) & (rms > 0)
+    return jnp.where(usable, widths / jnp.where(usable, rms, 1.0), ones)
+
+
+def make_read_warm_start_distribution(unravel_fn: Callable) -> Callable:
+    """Build the warm-start reader of a distribution ES (ADR 0015).
+
+    Parameters
+    ----------
+    unravel_fn : Callable
+        The algorithm's ``_unravel_solution``: evosax stores ``mean``
+        raveled, and the bundle carries it in the structure of ``x``.
+
+    Returns
+    -------
+    Callable
+        ``read(opt_state, x) -> (mean, diag_scale)``, both in the
+        structure of ``x``. ``mean`` is the state's ``mean`` as it is,
+        so a diverged mean is non-finite and the caller's fallback
+        applies. ``diag_scale`` is :func:`_diag_scale_flat`.
+    """
+
+    def read(opt_state: PyTree, x: PyTree) -> tuple[PyTree, PyTree]:
+        absent_mean, _ = read_warm_start_absent(None, x)
+        num_dims = sum(jnp.size(leaf) for leaf in jax.tree.leaves(x))
+
+        def like_x(flat: Array) -> PyTree:
+            return jax.tree.map(
+                lambda new, leaf: jnp.asarray(new, _float_like(leaf)),
+                unravel_fn(flat),
+                x,
+            )
+
+        raw_mean = getattr(opt_state, "mean", None)
+        mean = (
+            absent_mean
+            if raw_mean is None
+            else like_x(jnp.ravel(jnp.asarray(raw_mean, dtype=float)))
+        )
+        return mean, like_x(_diag_scale_flat(opt_state, num_dims))
+
+    return read
+
+
+def build_warm_start_reader(
+    name: str,
+    family: str,
+    unravel_fn: Callable | None = None,
+) -> Callable:
+    """Bind one optimizer's warm-start reader at construction time.
+
+    The warm-start reader fills :attr:`TransferBundle.mean` and
+    :attr:`TransferBundle.diag_scale`. It is separate from the scale
+    reader of :func:`build_transfer_fns`, whose ``(sigma, conf)`` output
+    every switching loop already consumes (ADR 0015).
+
+    Parameters
+    ----------
+    name : str
+        Registry name, normalised.
+    family : str
+        One of :data:`FAMILIES`.
+    unravel_fn : Callable or None, optional
+        The algorithm's ``_unravel_solution``. Required when the
+        optimizer reads as a ``distribution``.
+
+    Returns
+    -------
+    Callable
+        ``read(opt_state, x) -> (mean, diag_scale)``: the distribution
+        reader for an optimizer whose scale reader is ``distribution``,
+        :func:`read_warm_start_absent` for every other.
+
+    Raises
+    ------
+    ValueError
+        If a distribution reader is requested without ``unravel_fn``.
+    """
+    if transfer_spec_for(name, family).reader != "distribution":
+        return read_warm_start_absent
+    if unravel_fn is None:
+        raise ValueError(
+            "a 'distribution' warm-start reader needs unravel_fn: evosax "
+            "stores state.mean raveled, and the bundle carries it in the "
+            "structure of x"
+        )
+    return make_read_warm_start_distribution(unravel_fn)
 
 
 #                                                              The policy

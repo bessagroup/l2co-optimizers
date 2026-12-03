@@ -151,6 +151,17 @@ def test_all_symbols_are_importable():
             "seed_cmaes_covariance",
             "l2co_optimizers._src.evosax_implementations",
         ),
+        # Warm-start parts for a switch into L-BFGS (ADR 0015)
+        (
+            "build_warm_start_reader",
+            "l2co_optimizers._src.core.state_transfer",
+        ),
+        (
+            "read_warm_start_absent",
+            "l2co_optimizers._src.core.state_transfer",
+        ),
+        ("WarmStartReadFunction", "l2co_optimizers._src.core.typing"),
+        ("write_first_step", "l2co_optimizers._src.lbfgs"),
     ],
 )
 def test_facade_symbol_is_its_src_origin(name, module):
