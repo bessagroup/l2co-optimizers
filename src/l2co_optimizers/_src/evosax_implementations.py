@@ -75,6 +75,7 @@ from l2co_optimizers._src.core.typing import (
 from l2co_optimizers._src.core.update_class import UpdateClass
 from l2co_optimizers._src.core.utils import normalize_key
 from l2co_optimizers._src.plain_values import split_evosax_hyperparameters
+from l2co_optimizers._src.warm_transfer import build_warm_write_fn
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -450,6 +451,12 @@ def evosax_distribution_update(
         hyperparameters,
         ravel_fn=optimizer._ravel_solution,
     )
+    warm_write_fn = build_warm_write_fn(
+        name,
+        FAMILY_DISTRIBUTION,
+        hyperparameters,
+        ravel_fn=optimizer._ravel_solution,
+    )
     warm_start_read_fn = build_warm_start_reader(
         name, FAMILY_DISTRIBUTION, optimizer._unravel_solution
     )
@@ -465,6 +472,7 @@ def evosax_distribution_update(
         ask_fn=evosax_ask_fn(optimizer, es_params, bounded),
         transfer_read_fn=read_fn,
         transfer_write_fn=write_fn,
+        warm_write_fn=warm_write_fn,
         switch_ports=switch_ports,
         warm_start_read_fn=warm_start_read_fn,
     )
@@ -557,6 +565,9 @@ def evosax_population_update(
     read_fn, write_fn = build_transfer_fns(
         name, FAMILY_POPULATION, hyperparameters
     )
+    warm_write_fn = build_warm_write_fn(
+        name, FAMILY_POPULATION, hyperparameters
+    )
     switch_ports = build_switch_ports(name, FAMILY_POPULATION, es_params)
 
     return UpdateClass(
@@ -580,6 +591,7 @@ def evosax_population_update(
         ),
         transfer_read_fn=read_fn,
         transfer_write_fn=write_fn,
+        warm_write_fn=warm_write_fn,
         switch_ports=switch_ports,
     )
 

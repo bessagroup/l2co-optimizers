@@ -101,6 +101,7 @@ from l2co_optimizers._src.trust_constr import (
     trustconstr_transform,
 )
 from l2co_optimizers._src.turbo import TuRBO
+from l2co_optimizers._src.warm_transfer import build_warm_write_fn
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -241,6 +242,11 @@ class GradientParts(eqx.Module):
         gradient optimizer has neither, so always
         :func:`~l2co_optimizers._src.core.state_transfer.read_warm_start_absent`
         (ADR 0015).
+    warm_write_fn : Callable
+        ``warm_write_fn(bundle, opt_state, key, s0) -> opt_state``, the
+        writer of the ``warm`` transfer state, built by
+        :func:`~l2co_optimizers._src.warm_transfer.build_warm_write_fn`
+        exactly as the ``UpdateClass`` factory does (ADR 0016).
     """
 
     transform: optax.GradientTransformation = eqx.field(static=True)
@@ -254,6 +260,7 @@ class GradientParts(eqx.Module):
     warm_start_read_fn: Callable = eqx.field(
         static=True, default=read_warm_start_absent
     )
+    warm_write_fn: Callable | None = eqx.field(static=True, default=None)
 
 
 class PopulationParts(eqx.Module):
@@ -296,6 +303,11 @@ class PopulationParts(eqx.Module):
         by
         :func:`~l2co_optimizers._src.core.state_transfer.build_warm_start_reader`
         exactly as the ``UpdateClass`` factory does (ADR 0015).
+    warm_write_fn : Callable
+        ``warm_write_fn(bundle, opt_state, key, s0) -> opt_state``, the
+        writer of the ``warm`` transfer state, built by
+        :func:`~l2co_optimizers._src.warm_transfer.build_warm_write_fn`
+        exactly as the ``UpdateClass`` factory does (ADR 0016).
     """
 
     init_fn: Callable = eqx.field(static=True)
@@ -311,6 +323,7 @@ class PopulationParts(eqx.Module):
     warm_start_read_fn: Callable = eqx.field(
         static=True, default=read_warm_start_absent
     )
+    warm_write_fn: Callable | None = eqx.field(static=True, default=None)
 
 
 #                                                                  Resolution
@@ -478,6 +491,9 @@ def optimizer_parts(
         read_fn, write_fn = build_transfer_fns(
             name, FAMILY_GRADIENT, transfer_hyperparams
         )
+        warm_write_fn = build_warm_write_fn(
+            name, FAMILY_GRADIENT, transfer_hyperparams
+        )
         switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
         return GradientParts(
             transform=transform,
@@ -488,6 +504,7 @@ def optimizer_parts(
             family=FAMILY_GRADIENT,
             transfer_read_fn=read_fn,
             transfer_write_fn=write_fn,
+            warm_write_fn=warm_write_fn,
             popsize=members,
             switch_ports=switch_ports,
         )
@@ -500,6 +517,7 @@ def optimizer_parts(
         read_fn, write_fn = build_transfer_fns(
             name, FAMILY_GRADIENT, hyperparams
         )
+        warm_write_fn = build_warm_write_fn(name, FAMILY_GRADIENT, hyperparams)
         switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
         return GradientParts(
             transform=solver_transform(GRADIENT_SOLVERS[name](**hyperparams)),
@@ -508,6 +526,7 @@ def optimizer_parts(
             family=FAMILY_GRADIENT,
             transfer_read_fn=read_fn,
             transfer_write_fn=write_fn,
+            warm_write_fn=warm_write_fn,
             switch_ports=switch_ports,
         )
 
@@ -519,6 +538,7 @@ def optimizer_parts(
         read_fn, write_fn = build_transfer_fns(
             name, FAMILY_GRADIENT, hyperparams
         )
+        warm_write_fn = build_warm_write_fn(name, FAMILY_GRADIENT, hyperparams)
         switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
         return GradientParts(
             transform=STEPPED_SCIPY_TRANSFORMS[name](**hyperparams),
@@ -527,6 +547,7 @@ def optimizer_parts(
             family=FAMILY_GRADIENT,
             transfer_read_fn=read_fn,
             transfer_write_fn=write_fn,
+            warm_write_fn=warm_write_fn,
             switch_ports=switch_ports,
         )
 
@@ -538,6 +559,7 @@ def optimizer_parts(
         read_fn, write_fn = build_transfer_fns(
             name, FAMILY_GRADIENT, hyperparams
         )
+        warm_write_fn = build_warm_write_fn(name, FAMILY_GRADIENT, hyperparams)
         switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
         hessian_fn = None
         if hyperparams.get("hessian", "bfgs") == "exact":
@@ -551,6 +573,7 @@ def optimizer_parts(
             family=FAMILY_GRADIENT,
             transfer_read_fn=read_fn,
             transfer_write_fn=write_fn,
+            warm_write_fn=warm_write_fn,
             switch_ports=switch_ports,
         )
 
@@ -560,6 +583,7 @@ def optimizer_parts(
         read_fn, write_fn = build_transfer_fns(
             name, FAMILY_GRADIENT, hyperparams
         )
+        warm_write_fn = build_warm_write_fn(name, FAMILY_GRADIENT, hyperparams)
         switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
         hessian_fn = None
         if hyperparams.get("hessian", "limited-memory") == "exact":
@@ -571,6 +595,7 @@ def optimizer_parts(
             family=FAMILY_GRADIENT,
             transfer_read_fn=read_fn,
             transfer_write_fn=write_fn,
+            warm_write_fn=warm_write_fn,
             switch_ports=switch_ports,
         )
 
@@ -734,6 +759,12 @@ def optimizer_parts(
             hyperparams,
             ravel_fn=(algo._ravel_solution if is_distribution_based else None),
         )
+        warm_write_fn = build_warm_write_fn(
+            name,
+            family,
+            hyperparams,
+            ravel_fn=(algo._ravel_solution if is_distribution_based else None),
+        )
         switch_ports = build_switch_ports(name, family, es_params)
         warm_start_read_fn = build_warm_start_reader(
             name,
@@ -749,6 +780,7 @@ def optimizer_parts(
             family=family,
             transfer_read_fn=read_fn,
             transfer_write_fn=write_fn,
+            warm_write_fn=warm_write_fn,
             switch_ports=switch_ports,
             own_ask=spec.own_ask,
             warm_start_read_fn=warm_start_read_fn,
@@ -838,6 +870,9 @@ def optimizer_parts(
         read_fn, write_fn = build_transfer_fns(
             name, FAMILY_POPULATION, hyperparams
         )
+        warm_write_fn = build_warm_write_fn(
+            name, FAMILY_POPULATION, hyperparams
+        )
         switch_ports = build_switch_ports(name, FAMILY_POPULATION)
         return PopulationParts(
             init_fn=init_fn,
@@ -848,6 +883,7 @@ def optimizer_parts(
             family=FAMILY_POPULATION,
             transfer_read_fn=read_fn,
             transfer_write_fn=write_fn,
+            warm_write_fn=warm_write_fn,
             switch_ports=switch_ports,
             own_ask=spec.own_ask,
         )

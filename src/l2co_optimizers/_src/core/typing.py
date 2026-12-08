@@ -113,6 +113,15 @@ TransferWriteFunction = Callable[["TransferBundle", OptState], OptState]
 #: the structure of ``x`` (ADR 0015).
 WarmStartReadFunction = Callable[[OptState, PyTree], tuple[PyTree, PyTree]]
 
+#: ``warm_write_fn(bundle, opt_state, key, s0) -> opt_state`` -- folds a
+#: ``TransferBundle`` into an optimizer's own state under the ``warm``
+#: transfer state: the degeneracy checks and the sigma clamp around the
+#: receiver's init scale ``s0``, then the receiver's writer (ADR 0016).
+#: ``key`` draws the rows a population receiver fills around ``x``.
+WarmWriteFunction = Callable[
+    ["TransferBundle", OptState, PRNGKeyArray, Array], OptState
+]
+
 #: ``loss_fn(model, **sample) -> loss`` for one (unbatched) model, or
 #: ``loss_fn(model, key=key, **sample)`` when ``pass_rng``. Scalar
 #: output; the ``vmapped_loss*`` helpers add the population axis.

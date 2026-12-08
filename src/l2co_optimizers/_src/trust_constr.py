@@ -58,6 +58,13 @@ from jax.tree_util import Partial
 from jaxtyping import Array, Bool, Float, PyTree
 
 # Local
+from l2co_optimizers._src.core.state_transfer import (
+    TransferBundle,
+    _flat,
+    warm_inverse_curvature,
+    warm_pair_present,
+    warm_sigma_present,
+)
 from l2co_optimizers._src.core.typing import LossFunction, StopFunction
 from l2co_optimizers._src.core.update_class import UpdateClass
 from l2co_optimizers._src.exact_hessian import (
@@ -300,6 +307,62 @@ def _bfgs(st: TrustConstrState, s: Array, y: Array) -> TrustConstrState:
     B_new = B_new + jnp.outer(Bs, Bs) * (-1.0 / sBs)
     B = jnp.where(update, B_new, jnp.where(active, B, st.B))
     return eqx.tree_at(lambda s_: (s_.B, s_.first), st, (B, first))
+
+
+def warm_seed(st: PyTree, bundle: TransferBundle) -> PyTree:
+    """Seed trust-constr's Hessian and trust radius under ``warm``.
+
+    On a jump, ``B`` becomes ``I / h0``
+    (:func:`~l2co_optimizers._src.core.state_transfer.warm_inverse_curvature`),
+    then one BFGS update with the secant pair when it is usable, and
+    ``first`` clears so that scipy's ``init_scale="auto"`` does not
+    rescale it on the next update. With a usable sigma the trust radius
+    becomes ``sigma * sqrt(n)``: the first step has RMS length sigma at
+    most. A state of the whole-run scipy variant (a box, or an exact
+    Hessian on a ``pass_rng`` loss) is returned unchanged (ADR 0016).
+
+    Parameters
+    ----------
+    st : PyTree
+        The receiver's state.
+    bundle : TransferBundle
+        A sanitized bundle.
+
+    Returns
+    -------
+    PyTree
+        The seeded state.
+    """
+    if not isinstance(st, TrustConstrState):
+        return st
+    jumping = jnp.asarray(bundle.moves_iterate)
+    n = st.B.shape[0]
+    h0, h_ok = warm_inverse_curvature(bundle)
+    B = jnp.eye(n, dtype=st.B.dtype) / h0
+    pair_ok = warm_pair_present(bundle)
+    s = jnp.where(pair_ok, _flat(bundle.last_step), 1.0).astype(st.B.dtype)
+    y = jnp.where(pair_ok, _flat(bundle.last_grad_change), 1.0).astype(
+        st.B.dtype
+    )
+    Bs = B @ s
+    updated = (
+        B
+        + jnp.outer(y, y) / jnp.dot(s, y)
+        - jnp.outer(Bs, Bs) / (jnp.dot(s, Bs))
+    )
+    B = jnp.where(pair_ok & jnp.all(jnp.isfinite(updated)), updated, B)
+    apply = jumping & h_ok & jnp.all(jnp.isfinite(B))
+    sigma_ok = jumping & warm_sigma_present(bundle)
+    radius = jnp.sqrt(jnp.asarray(n, dtype=st.radius.dtype)) * bundle.sigma
+    return eqx.tree_at(
+        lambda s_: (s_.B, s_.first, s_.radius),
+        st,
+        (
+            jnp.where(apply, B, st.B).astype(st.B.dtype),
+            jnp.where(apply, False, st.first),
+            jnp.where(sigma_ok, radius, st.radius).astype(st.radius.dtype),
+        ),
+    )
 
 
 def _judge(

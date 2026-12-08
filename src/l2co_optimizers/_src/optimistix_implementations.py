@@ -94,6 +94,7 @@ from l2co_optimizers._src.core.typing import (
     StopFunction,
 )
 from l2co_optimizers._src.core.update_class import UpdateClass
+from l2co_optimizers._src.warm_transfer import build_warm_write_fn
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -699,6 +700,7 @@ def _gradient_solver_update(
     transfer_read_fn, transfer_write_fn = build_transfer_fns(
         name, FAMILY_GRADIENT
     )
+    warm_write_fn = build_warm_write_fn(name, FAMILY_GRADIENT)
     switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
 
     _, static = eqx.partition(model, eqx.is_inexact_array)
@@ -768,6 +770,7 @@ def _gradient_solver_update(
         family=FAMILY_GRADIENT,
         transfer_read_fn=transfer_read_fn,
         transfer_write_fn=transfer_write_fn,
+        warm_write_fn=warm_write_fn,
         switch_ports=switch_ports,
     )
 

@@ -121,9 +121,19 @@ __all__ = [
     "TransferBundle",
     "TransferSpec",
     "build_transfer_fns",
+    "WARM_SIGMA_RANGE",
     "build_warm_start_reader",
+    "clamp_warm_sigma",
     "read_warm_start_absent",
+    "sanitize_warm_bundle",
     "transfer_spec_for",
+    "warm_archive_rows",
+    "warm_gradient_present",
+    "warm_init_scale",
+    "warm_inverse_curvature",
+    "warm_location_valid",
+    "warm_pair_present",
+    "warm_sigma_present",
 ]
 
 
@@ -175,6 +185,22 @@ FAMILIES = (
 
 #                                                              The bundle
 # =============================================================================
+
+
+def _nan_like(x: PyTree, rows: int | None = None) -> PyTree:
+    """All NaN in the structure of ``x``, with ``rows`` leading if given."""
+
+    def leaf_nan(leaf):
+        lead = () if rows is None else (rows,)
+        return jnp.full(lead + jnp.shape(leaf), jnp.nan, _float_like(leaf))
+
+    return jax.tree.map(leaf_nan, x)
+
+
+def _archive_rows(archive_x: PyTree) -> int:
+    """The number of rows ``K`` of an archive (its leading axis)."""
+    leaves = jax.tree.leaves(archive_x)
+    return int(jnp.shape(leaves[0])[0]) if leaves else 0
 
 
 class TransferBundle(eqx.Module):
@@ -231,6 +257,28 @@ class TransferBundle(eqx.Module):
         outgoing optimizer has none, which is the default. Only the
         ``diag_step`` warm start reads it: the general handshake carries
         no shape (``l2co ADR 0013``), and no writer here reads it.
+    g_best : PyTree
+        The gradient at ``x``, with the structure of ``x``. All NaN when
+        the run has none, which is the default. Only the ``warm``
+        writers read it (ADR 0016).
+    archive_x : PyTree
+        Up to ``K`` points the run evaluated, best first, each with the
+        structure of ``x`` and a leading axis of ``K``. A row that is all
+        NaN is empty. The default has ``K = 0``. Only the ``warm``
+        writers read it (ADR 0016).
+    archive_f : Float[Array, " K"]
+        The loss at each row of ``archive_x``; NaN for an empty row.
+    archive_g : PyTree
+        The gradient at each row of ``archive_x``, shaped as it; a row
+        that is all NaN has no gradient.
+    last_step : PyTree
+        The secant step ``s``: the run's current centre minus its
+        previous one, with the structure of ``x``. All NaN when absent,
+        which is the default. Only the ``warm`` writers read it.
+    last_grad_change : PyTree
+        The gradient change ``y`` that pairs with ``last_step``: the
+        gradient at the current centre minus the gradient at the
+        previous one. All NaN when absent.
     """
 
     x: PyTree
@@ -242,12 +290,20 @@ class TransferBundle(eqx.Module):
     )
     mean: PyTree = None
     diag_scale: PyTree = None
+    g_best: PyTree = None
+    archive_x: PyTree = None
+    archive_f: Float[Array, " K"] = None
+    archive_g: PyTree = None
+    last_step: PyTree = None
+    last_grad_change: PyTree = None
 
     def __post_init__(self) -> None:
-        """Fill an omitted ``mean`` with NaN and ``diag_scale`` with ones.
+        """Fill every omitted optional field with its "absent" value.
 
-        A caller that knows nothing about the warm-start fields builds a
-        bundle as before and gets the "absent" values, in the structure
+        ``mean`` is NaN and ``diag_scale`` ones (ADR 0015). ``g_best``,
+        ``last_step`` and ``last_grad_change`` are NaN, and the archive
+        has no rows (ADR 0016). A caller that knows nothing about these
+        fields builds a bundle as before and gets them in the structure
         of ``x``, so every branch of a ``lax.switch`` agrees on layout.
         """
         if self.mean is None or self.diag_scale is None:
@@ -256,6 +312,18 @@ class TransferBundle(eqx.Module):
                 self.mean = absent_mean
             if self.diag_scale is None:
                 self.diag_scale = absent_diag
+        for name in ("g_best", "last_step", "last_grad_change"):
+            if getattr(self, name) is None:
+                setattr(self, name, _nan_like(self.x))
+        if self.archive_x is None:
+            self.archive_x = _nan_like(self.x, rows=0)
+        if self.archive_f is None:
+            rows = _archive_rows(self.archive_x)
+            self.archive_f = jnp.full((rows,), jnp.nan, dtype=float)
+        if self.archive_g is None:
+            self.archive_g = jax.tree.map(
+                lambda leaf: jnp.full_like(leaf, jnp.nan), self.archive_x
+            )
 
     @classmethod
     def absent(cls, x: PyTree, f: Float[Array, ""]) -> TransferBundle:
@@ -1569,6 +1637,376 @@ def build_warm_start_reader(
             "structure of x"
         )
     return make_read_warm_start_distribution(unravel_fn)
+
+
+#                                                     The warm transfer state
+# =============================================================================
+
+WARM_SIGMA_RANGE = 100.0
+"""How far a ``warm`` sigma may lie from the receiver's init scale ``s0``.
+
+A usable sigma is clamped to ``[s0 / WARM_SIGMA_RANGE, s0 *
+WARM_SIGMA_RANGE]`` (ADR 0016). The floor stops a collapsed sigma, such
+as ``1e-32`` from a converged L-BFGS, from stalling the receiver; the
+ceiling stops a diverged sender's sigma.
+"""
+
+
+def _tree_vdot(a: PyTree, b: PyTree) -> Array:
+    """The dot product of two trees of one structure, over every leaf."""
+    return sum(
+        jnp.vdot(jnp.ravel(u).astype(float), jnp.ravel(v).astype(float))
+        for u, v in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True)
+    )
+
+
+def _tree_all_nan(tree: PyTree) -> Array:
+    """Whether every entry of every leaf of ``tree`` is NaN."""
+    leaves = jax.tree.leaves(tree)
+    if not leaves:
+        return jnp.asarray(True)
+    return jnp.all(jnp.stack([jnp.all(jnp.isnan(leaf)) for leaf in leaves]))
+
+
+def _tree_where(pred: Array, new: PyTree, old: PyTree) -> PyTree:
+    """``new`` where the scalar ``pred`` holds, else ``old``, leaf-wise."""
+    return jax.tree.map(lambda a, b: _blend(pred, a, b), new, old)
+
+
+def _by_row(leaf: Array, rows: int) -> Array:
+    """One archive leaf as ``(rows, entries per row)``; ``rows`` may be 0."""
+    leaf = jnp.asarray(leaf)
+    per_row = 1
+    for size in leaf.shape[1:]:
+        per_row *= size
+    return jnp.reshape(leaf, (rows, per_row))
+
+
+def _rows_finite(archive: PyTree) -> Array:
+    """Per row of ``archive``: whether every entry of the row is finite."""
+    rows = _archive_rows(archive)
+    flags = [
+        jnp.all(jnp.isfinite(_by_row(leaf, rows)), axis=1)
+        for leaf in jax.tree.leaves(archive)
+    ]
+    if not flags:
+        return jnp.zeros((rows,), dtype=bool)
+    return jnp.all(jnp.stack(flags), axis=0)
+
+
+def _rows_all_nan(archive: PyTree) -> Array:
+    """Per row of ``archive``: whether every entry of the row is NaN."""
+    rows = _archive_rows(archive)
+    flags = [
+        jnp.all(jnp.isnan(_by_row(leaf, rows)), axis=1)
+        for leaf in jax.tree.leaves(archive)
+    ]
+    if not flags:
+        return jnp.ones((rows,), dtype=bool)
+    return jnp.all(jnp.stack(flags), axis=0)
+
+
+def _where_rows(keep: Array, archive: PyTree) -> PyTree:
+    """``archive`` with every row where ``keep`` is false set to NaN."""
+
+    def leaf_rows(leaf):
+        mask = jnp.reshape(keep, keep.shape + (1,) * (jnp.ndim(leaf) - 1))
+        return jnp.where(mask, leaf, jnp.nan).astype(leaf.dtype)
+
+    return jax.tree.map(leaf_rows, archive)
+
+
+def warm_location_valid(bundle: TransferBundle) -> Array:
+    """Whether the bundle carries a usable location: finite ``x`` and ``f``.
+
+    Parameters
+    ----------
+    bundle : TransferBundle
+        The bundle.
+
+    Returns
+    -------
+    Array
+        Scalar boolean.
+    """
+    return _all_finite(bundle.x) & jnp.isfinite(bundle.f)
+
+
+def warm_gradient_present(bundle: TransferBundle) -> Array:
+    """Whether ``bundle.g_best`` is a usable gradient: every entry finite.
+
+    An all-zero gradient is a gradient. All NaN is absence; mixed NaN
+    and finite, or any infinity, is rejected and reads as absence.
+
+    Parameters
+    ----------
+    bundle : TransferBundle
+        The bundle.
+
+    Returns
+    -------
+    Array
+        Scalar boolean.
+    """
+    return _all_finite(bundle.g_best)
+
+
+def warm_pair_present(bundle: TransferBundle) -> Array:
+    """Whether the secant pair is usable: finite, ``s != 0`` and ``s'y > 0``.
+
+    Parameters
+    ----------
+    bundle : TransferBundle
+        The bundle.
+
+    Returns
+    -------
+    Array
+        Scalar boolean.
+    """
+    s, y = bundle.last_step, bundle.last_grad_change
+    finite = _all_finite(s) & _all_finite(y)
+    sty = _tree_vdot(s, y)
+    moved = _tree_vdot(s, s) > 0.0
+    return finite & moved & jnp.isfinite(sty) & (sty > 0.0)
+
+
+def warm_archive_rows(bundle: TransferBundle) -> Array:
+    """Which archive rows are valid: finite ``x`` row and finite ``f``.
+
+    Parameters
+    ----------
+    bundle : TransferBundle
+        The bundle.
+
+    Returns
+    -------
+    Array
+        Boolean, one per row of ``bundle.archive_x``.
+    """
+    return _rows_finite(bundle.archive_x) & jnp.isfinite(bundle.archive_f)
+
+
+def warm_sigma_present(bundle: TransferBundle) -> Array:
+    """Whether a sanitized bundle carries a usable sigma.
+
+    Under ``warm`` the confidence is ignored (ADR 0016): this checks the
+    value only, finite and positive.
+
+    Parameters
+    ----------
+    bundle : TransferBundle
+        The bundle.
+
+    Returns
+    -------
+    Array
+        Scalar boolean.
+    """
+    sigma = jnp.asarray(bundle.sigma, dtype=float)
+    return jnp.isfinite(sigma) & (sigma > 0.0)
+
+
+def clamp_warm_sigma(sigma: Array, s0: Array) -> tuple[Array, Array]:
+    """Clamp a ``warm`` sigma into ``[s0 / 100, 100 * s0]``.
+
+    Parameters
+    ----------
+    sigma : Array
+        The sender's sigma.
+    s0 : Array
+        The receiver's init scale (:func:`warm_init_scale`). When it is
+        not finite and positive, no clamp applies.
+
+    Returns
+    -------
+    tuple[Array, Array]
+        ``(sigma, usable)``. A NaN, infinite, zero or negative sigma is
+        not usable and comes back as ``0.0``.
+    """
+    sigma = jnp.asarray(sigma, dtype=float)
+    s0 = jnp.asarray(s0, dtype=float)
+    usable = jnp.isfinite(sigma) & (sigma > 0.0)
+    s0_ok = jnp.isfinite(s0) & (s0 > 0.0)
+    clamped = jnp.clip(sigma, s0 / WARM_SIGMA_RANGE, s0 * WARM_SIGMA_RANGE)
+    clamped = jnp.where(s0_ok, clamped, sigma)
+    return jnp.where(usable, clamped, 0.0), usable
+
+
+def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
+    """Apply the ``warm`` degeneracy checks and the sigma clamp (ADR 0016).
+
+    Every slot is checked on its own, and a rejected value becomes the
+    slot's "absent" value, so a writer only ever reads usable values or
+    absence:
+
+    * ``x`` or ``f`` not finite: ``moves_iterate`` becomes ``False``, so
+      the receiver resumes its own state. ``x`` and ``f`` stay as they
+      are; every writer gates its use of them on ``moves_iterate``.
+    * ``sigma`` not finite and positive: ``0.0`` with
+      :data:`CONF_ABSENT`. A usable one is clamped
+      (:func:`clamp_warm_sigma`) and gets :data:`CONF_EXACT`: the
+      sender's ``conf_sigma`` is ignored under ``warm``.
+    * ``g_best`` with any non-finite entry: all NaN.
+    * an archive row with a non-finite ``x`` entry or a non-finite
+      ``f``: all NaN, ``x``, ``f`` and ``g`` alike. A valid row whose
+      gradient is not all finite keeps ``x`` and ``f`` and gets a NaN
+      gradient.
+    * the secant pair, unless finite with ``s != 0`` and ``s'y > 0``:
+      all NaN.
+
+    Parameters
+    ----------
+    bundle : TransferBundle
+        What the run handed over.
+    s0 : Array
+        The receiver's init scale (:func:`warm_init_scale`).
+
+    Returns
+    -------
+    TransferBundle
+        The bundle with every rejected value replaced by absence.
+    """
+    moves = jnp.asarray(bundle.moves_iterate) & warm_location_valid(bundle)
+    sigma, sigma_ok = clamp_warm_sigma(bundle.sigma, s0)
+    conf = jnp.where(sigma_ok, CONF_EXACT, CONF_ABSENT).astype(float)
+
+    g_ok = warm_gradient_present(bundle)
+    g_best = _tree_where(g_ok, bundle.g_best, _nan_like(bundle.g_best))
+
+    rows_ok = warm_archive_rows(bundle)
+    archive_x = _where_rows(rows_ok, bundle.archive_x)
+    archive_f = jnp.where(rows_ok, bundle.archive_f, jnp.nan)
+    g_rows_ok = rows_ok & _rows_finite(bundle.archive_g)
+    archive_g = _where_rows(g_rows_ok, bundle.archive_g)
+
+    pair_ok = warm_pair_present(bundle)
+    last_step = _tree_where(
+        pair_ok, bundle.last_step, _nan_like(bundle.last_step)
+    )
+    last_grad_change = _tree_where(
+        pair_ok, bundle.last_grad_change, _nan_like(bundle.last_grad_change)
+    )
+
+    return TransferBundle(
+        x=bundle.x,
+        f=bundle.f,
+        sigma=sigma,
+        conf_sigma=conf,
+        moves_iterate=moves,
+        mean=bundle.mean,
+        diag_scale=bundle.diag_scale,
+        g_best=g_best,
+        archive_x=archive_x,
+        archive_f=archive_f,
+        archive_g=archive_g,
+        last_step=last_step,
+        last_grad_change=last_grad_change,
+    )
+
+
+def _flat(tree: PyTree) -> Array:
+    """Every leaf of ``tree`` raveled and joined, as floats."""
+    leaves = jax.tree.leaves(tree)
+    if not leaves:
+        return jnp.zeros((0,))
+    return jnp.concatenate(
+        [jnp.ravel(jnp.asarray(leaf, dtype=float)) for leaf in leaves]
+    )
+
+
+def warm_inverse_curvature(bundle: TransferBundle) -> tuple[Array, Array]:
+    """The size ``h0`` of a quasi-Newton receiver's first inverse Hessian.
+
+    Read from a sanitized bundle, in this order (ADR 0016):
+
+    1. the secant pair: ``h0 = s'y / y'y``, the usual L-BFGS scaling;
+    2. the archive's mean loss gap above ``f``: for a quadratic sampled
+       around its minimum at RMS width ``sigma`` per coordinate the mean
+       gap is ``sigma**2 * tr(A) / 2``, so ``h0 = sigma**2 * d / (2 *
+       mean_df)`` is the inverse of the mean curvature. Only rows above
+       ``f`` count, and it needs a usable sigma;
+    3. the first step: ``h0 = sigma / rms(g_best)``, so that the first
+       quasi-Newton step ``h0 * g`` has RMS length ``sigma``.
+
+    Parameters
+    ----------
+    bundle : TransferBundle
+        A bundle from :func:`sanitize_warm_bundle`.
+
+    Returns
+    -------
+    tuple[Array, Array]
+        ``(h0, usable)``; ``h0`` is ``1.0`` where nothing is usable.
+    """
+    s, y = _flat(bundle.last_step), _flat(bundle.last_grad_change)
+    pair_ok = warm_pair_present(bundle)
+    yy = jnp.dot(y, y)
+    h_pair = jnp.dot(s, y) / jnp.where(yy > 0.0, yy, 1.0)
+    pair_ok = pair_ok & (yy > 0.0) & jnp.isfinite(h_pair) & (h_pair > 0.0)
+
+    sigma = jnp.asarray(bundle.sigma, dtype=float)
+    sigma_ok = warm_sigma_present(bundle)
+    num_dims = _flat(bundle.x).shape[0]
+    gaps = jnp.asarray(bundle.archive_f, dtype=float) - bundle.f
+    above = warm_archive_rows(bundle) & jnp.isfinite(gaps) & (gaps > 0.0)
+    n_above = jnp.sum(above)
+    mean_gap = jnp.sum(jnp.where(above, gaps, 0.0)) / jnp.maximum(n_above, 1)
+    h_gap = sigma**2 * num_dims / (2.0 * jnp.where(n_above > 0, mean_gap, 1.0))
+    gap_ok = (
+        sigma_ok
+        & (n_above > 0)
+        & jnp.isfinite(bundle.f)
+        & jnp.isfinite(h_gap)
+        & (h_gap > 0.0)
+    )
+
+    g_rms = _rms(bundle.g_best)
+    g_ok = warm_gradient_present(bundle) & (g_rms > 0.0)
+    h_step = sigma / jnp.where(g_ok, g_rms, 1.0)
+    step_ok = sigma_ok & g_ok & jnp.isfinite(h_step) & (h_step > 0.0)
+
+    h0 = jnp.where(
+        pair_ok,
+        h_pair,
+        jnp.where(gap_ok, h_gap, jnp.where(step_ok, h_step, 1.0)),
+    )
+    return h0, pair_ok | gap_ok | step_ok
+
+
+def warm_init_scale(
+    read_fn: TransferReadFunction | None,
+    init_state: PyTree,
+    sampler_scale: float | Array,
+) -> Array:
+    """The init scale ``s0`` the ``warm`` sigma clamp is centred on.
+
+    It is what the receiver's own scale reader reports on a freshly
+    initialised state. A receiver whose reader reports nothing there
+    (L-BFGS, the solvers, the Adam family before their first update)
+    gets the run's initial sampler scale instead.
+
+    Parameters
+    ----------
+    read_fn : TransferReadFunction or None
+        The receiver's scale reader; ``None`` reads as nothing.
+    init_state : PyTree
+        A fresh state from the receiver's ``init``.
+    sampler_scale : float or Array
+        The run's initial sampler scale, the caller's.
+
+    Returns
+    -------
+    Array
+        Scalar ``s0``.
+    """
+    fallback = jnp.asarray(sampler_scale, dtype=float)
+    if read_fn is None:
+        return fallback
+    sigma, conf = read_fn(init_state)
+    sigma = jnp.asarray(sigma, dtype=float)
+    usable = (conf > CONF_ABSENT) & jnp.isfinite(sigma) & (sigma > 0.0)
+    return jnp.where(usable, sigma, fallback)
 
 
 #                                                              The policy
