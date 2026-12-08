@@ -81,10 +81,15 @@ from l2co_optimizers._src.core.state_transfer import (
     FAMILY_DISTRIBUTION,
     FAMILY_GRADIENT,
     FAMILY_POPULATION,
+    WARM_SIGMA_RANGE,
     TransferBundle,
     build_transfer_fns,
     build_warm_start_reader,
+    clamp_warm_sigma,
     read_warm_start_absent,
+    sanitize_warm_bundle,
+    warm_init_scale,
+    warm_inverse_curvature,
 )
 from l2co_optimizers._src.core.switch_ports import (
     Shape,
@@ -106,6 +111,7 @@ from l2co_optimizers._src.core.typing import (
     TransferReadFunction,
     TransferWriteFunction,
     WarmStartReadFunction,
+    WarmWriteFunction,
 )
 from l2co_optimizers._src.core.update_class import (
     RunResult,
@@ -155,6 +161,11 @@ __credits__ = ["Martin van der Schelling"]
 __status__ = "Stable"
 # =============================================================================
 
+from l2co_optimizers._src.warm_transfer import (
+    build_warm_write_fn,
+    warm_population,
+)
+
 __all__ = [
     "ALIAS_HYPERPARAMETER",
     "CONF_ABSENT",
@@ -169,6 +180,7 @@ __all__ = [
     "FAMILY_DISTRIBUTION",
     "FAMILY_GRADIENT",
     "FAMILY_POPULATION",
+    "WARM_SIGMA_RANGE",
     "AskFunction",
     "BatchState",
     "Carry",
@@ -197,11 +209,14 @@ __all__ = [
     "TransferWriteFunction",
     "UpdateClass",
     "WarmStartReadFunction",
+    "WarmWriteFunction",
     "batch_evaluate",
     "batch_reset",
     "build_switch_ports",
     "build_transfer_fns",
     "build_warm_start_reader",
+    "build_warm_write_fn",
+    "clamp_warm_sigma",
     "constraint_handling",
     "constant_sampling",
     "count_parameters",
@@ -231,6 +246,7 @@ __all__ = [
     "register_schedule_namer",
     "reset",
     "run",
+    "sanitize_warm_bundle",
     "seed_cmaes_covariance",
     "seed_inverse_hessian",
     "shade_mapping",
@@ -242,6 +258,9 @@ __all__ = [
     "vmapped_loss_and_grad",
     "vmapped_loss_and_grad_with_rng",
     "vmapped_loss_with_rng",
+    "warm_init_scale",
+    "warm_inverse_curvature",
+    "warm_population",
     "write_first_step",
     "xavier_sampling",
 ]

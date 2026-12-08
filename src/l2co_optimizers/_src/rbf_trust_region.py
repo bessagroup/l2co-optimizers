@@ -96,6 +96,7 @@ from l2co_optimizers._src.core.update_class import UpdateClass
 from l2co_optimizers._src.evosax_implementations import (
     evosax_population_based_fn,
 )
+from l2co_optimizers._src.warm_transfer import build_warm_write_fn
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -581,6 +582,9 @@ def rbf_trust_region_update(
     read_fn, write_fn = build_transfer_fns(
         "rbf_trust_region", FAMILY_POPULATION, hyperparameters
     )
+    warm_write_fn = build_warm_write_fn(
+        "rbf_trust_region", FAMILY_POPULATION, hyperparameters
+    )
     # Keyed by the registry's normalised name, which is what the spec
     # table uses.
     switch_ports = build_switch_ports("rbftrustregion", FAMILY_POPULATION)
@@ -594,6 +598,7 @@ def rbf_trust_region_update(
         family=FAMILY_POPULATION,
         transfer_read_fn=read_fn,
         transfer_write_fn=write_fn,
+        warm_write_fn=warm_write_fn,
         switch_ports=switch_ports,
     )
 

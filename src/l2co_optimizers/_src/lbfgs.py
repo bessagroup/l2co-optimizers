@@ -103,6 +103,7 @@ from l2co_optimizers._src.optax_implementations import (
     optax_update_extra_kwargs,
     step_fevals,
 )
+from l2co_optimizers._src.warm_transfer import build_warm_write_fn
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -812,6 +813,9 @@ def lbfgs_update(
     read_fn, write_fn = build_transfer_fns(
         "lbfgs", FAMILY_GRADIENT, hyperparameters
     )
+    warm_write_fn = build_warm_write_fn(
+        "lbfgs", FAMILY_GRADIENT, hyperparameters
+    )
     switch_ports = build_switch_ports("lbfgs", FAMILY_GRADIENT)
 
     if popsize > 1:
@@ -839,6 +843,7 @@ def lbfgs_update(
             family=FAMILY_GRADIENT,
             transfer_read_fn=read_fn,
             transfer_write_fn=write_fn,
+            warm_write_fn=warm_write_fn,
             switch_ports=switch_ports,
         )
 
@@ -884,6 +889,7 @@ def lbfgs_update(
         family=FAMILY_GRADIENT,
         transfer_read_fn=read_fn,
         transfer_write_fn=write_fn,
+        warm_write_fn=warm_write_fn,
         switch_ports=switch_ports,
     )
 

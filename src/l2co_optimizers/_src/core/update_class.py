@@ -52,6 +52,7 @@ from l2co_optimizers._src.core.typing import (
     TransferReadFunction,
     TransferWriteFunction,
     WarmStartReadFunction,
+    WarmWriteFunction,
 )
 
 #                                                          Authorship & Credits
@@ -205,6 +206,15 @@ class UpdateClass(eqx.Module):
         a run's history keeps its structure. NaN where the reader reports
         no confidence, where there is no reader, and on a skipped step.
         Set it with :meth:`with_record_step_size`.
+    warm_write_fn : WarmWriteFunction or None
+        ``warm_write_fn(bundle, opt_state, key, s0) -> opt_state`` -- the
+        writer of the ``warm`` transfer state (ADR 0016): the degeneracy
+        checks and the sigma clamp around the init scale ``s0``, then
+        this optimizer's own ``warm`` writer, built by
+        :func:`~l2co_optimizers._src.warm_transfer.build_warm_write_fn`.
+        Set by every factory of a switchable optimizer; ``None`` only for
+        a hand-constructed ``UpdateClass``. :attr:`transfer_write_fn`
+        stays the writer of ``full``.
     """
 
     #: See the class docstring. A ``ClassVar`` annotation keeps this out
@@ -234,6 +244,9 @@ class UpdateClass(eqx.Module):
         static=True, default=None
     )
     record_step_size: bool = eqx.field(static=True, default=False)
+    warm_write_fn: WarmWriteFunction | None = eqx.field(
+        static=True, default=None
+    )
 
     def with_true_loss_fn(
         self, true_loss_fn: Callable[[PyTree], Array] | None

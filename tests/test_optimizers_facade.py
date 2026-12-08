@@ -162,6 +162,21 @@ def test_all_symbols_are_importable():
         ),
         ("WarmStartReadFunction", "l2co_optimizers._src.core.typing"),
         ("write_first_step", "l2co_optimizers._src.lbfgs"),
+        # The warm transfer state (ADR 0016)
+        ("WARM_SIGMA_RANGE", "l2co_optimizers._src.core.state_transfer"),
+        ("clamp_warm_sigma", "l2co_optimizers._src.core.state_transfer"),
+        (
+            "sanitize_warm_bundle",
+            "l2co_optimizers._src.core.state_transfer",
+        ),
+        ("warm_init_scale", "l2co_optimizers._src.core.state_transfer"),
+        (
+            "warm_inverse_curvature",
+            "l2co_optimizers._src.core.state_transfer",
+        ),
+        ("WarmWriteFunction", "l2co_optimizers._src.core.typing"),
+        ("build_warm_write_fn", "l2co_optimizers._src.warm_transfer"),
+        ("warm_population", "l2co_optimizers._src.warm_transfer"),
     ],
 )
 def test_facade_symbol_is_its_src_origin(name, module):

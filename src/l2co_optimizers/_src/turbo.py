@@ -97,6 +97,7 @@ from l2co_optimizers._src.rbf_trust_region import (
     _mean_sq_dist,
     default_n_candidates,
 )
+from l2co_optimizers._src.warm_transfer import build_warm_write_fn
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -523,6 +524,9 @@ def turbo_update(
     read_fn, write_fn = build_transfer_fns(
         "turbo", FAMILY_POPULATION, hyperparameters
     )
+    warm_write_fn = build_warm_write_fn(
+        "turbo", FAMILY_POPULATION, hyperparameters
+    )
     switch_ports = build_switch_ports("turbo", FAMILY_POPULATION)
 
     return UpdateClass(
@@ -534,6 +538,7 @@ def turbo_update(
         family=FAMILY_POPULATION,
         transfer_read_fn=read_fn,
         transfer_write_fn=write_fn,
+        warm_write_fn=warm_write_fn,
         switch_ports=switch_ports,
     )
 

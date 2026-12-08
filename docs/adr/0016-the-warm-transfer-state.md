@@ -1,0 +1,140 @@
+---
+status: accepted
+---
+
+# The `warm` transfer state
+
+A switch hands control from one optimizer to the next. Today the
+incoming optimizer gets the run's best point and the outgoing
+optimizer's scale `sigma`, and nothing else. That is the `full`
+transfer state. The run knows more than that: the gradient at the best
+point, the other good points it evaluated, and its last step with the
+gradient change along it (a secant pair). The `warm` transfer state
+hands this over too.
+
+The plan `plans/transfer-restart` (sections 3 and 4) decides what
+`warm` means. l2co builds and applies it (l2co ADR 0019). This ADR
+records the optimizer half: the new bundle slots, the checks, the sigma
+clamp and the writers.
+
+## Decision
+
+### The bundle gets six slots
+
+`TransferBundle` gets these fields. If a caller omits a field, it is
+absent. So every caller that builds a bundle today keeps its layout.
+
+| Field | Shape | Absent value |
+|---|---|---|
+| `g_best` | as `x` | all NaN |
+| `archive_x` | as `x`, with a leading axis of `K` | `K = 0` |
+| `archive_f` | `(K,)` | `K = 0` |
+| `archive_g` | as `archive_x` | `K = 0` |
+| `last_step` (`s`) | as `x` | all NaN |
+| `last_grad_change` (`y`) | as `x` | all NaN |
+
+An archive row that is all NaN is empty. The `full` writers do not read
+these fields. `full` stays byte-identical.
+
+### Every slot is checked on its own
+
+`sanitize_warm_bundle(bundle, s0)` replaces each rejected value with
+absence. A writer then reads only usable values or absence.
+
+| Slot | Rejected | Result |
+|---|---|---|
+| `x`, `f` | any NaN or infinity | `moves_iterate` becomes false: the receiver resumes its own state |
+| `sigma` | NaN, infinity, zero, negative | absent: the receiver keeps its own scale |
+| `g_best` | mixed NaN and finite, any infinity | absent |
+| archive row | non-finite `x` entry, non-finite `f` | the row is empty |
+| archive gradient row | mixed or infinite | that row has no gradient. `x` and `f` stay |
+| `s`, `y` | non-finite, `s = 0`, `s'y <= 0` | the pair is absent |
+
+A usable sigma is clamped to `[s0 / 100, 100 * s0]` (`clamp_warm_sigma`,
+`WARM_SIGMA_RANGE`). `s0` is the receiver's init scale: what its own
+scale reader reports on a fresh state. If the reader reports nothing
+there, `s0` is the run's initial sampler scale
+(`warm_init_scale(read_fn, init_state, sampler_scale)`). The floor
+stops a collapsed sigma, for example `1e-32` from a converged L-BFGS,
+from stalling a line search. The ceiling stops a diverged sender. The
+confidence `conf_sigma` is ignored under `warm`.
+
+### One `warm` writer per optimizer
+
+`warm_write_fn(bundle, opt_state, key, s0) -> opt_state` is built by
+`build_warm_write_fn(name, family, hyperparameters, ravel_fn)`, next to
+the `full` writer. `UpdateClass`, `GradientParts` and `PopulationParts`
+carry it. The writer sanitizes the bundle, runs the receiver's `full`
+writer on it, and then runs a class-specific writer where there is one.
+The key draws the rows a population receiver fills.
+
+The writers live in `_src/warm_transfer.py`, outside `core`, because
+they name optimizers. They read states by field name, as the `full`
+writers do. The IPOPT and trust-constr writers are in their own
+modules (`warm_seed`).
+
+| Receiver | `warm` writer |
+|---|---|
+| a gradient optimizer with no row below | `full`, then on a jump: momentum (`mu`, `m`, `trace`) zeroed, a previous gradient (`prev_updates`, `previous_gradient`) set to `g_best` or zero. Adan also zeroes `g` and `v`. SM3 keeps its `mu`, which is its second moment. |
+| Adam family (`ADAM_STYLE`, AdaMax) | on a jump with `g_best`: `m_hat = g` and `sqrt(v_hat) = lr * abs(g) / s`, with `s` sigma or `s0`, stored at the receiver's own count (at least 1). The scale reader then reads `s`. Without `g_best`: moments and count reset. |
+| RMSprop | on a jump with `g_best`: `sqrt(nu) = lr * abs(g) / s`. Without: `nu = 0`. |
+| Rprop | `full` (step sizes at RMS sigma), then on a jump with `g_best`: `prev_updates = step_sizes * sign(g)`, so the first iteration is a descent step, not a zero step. |
+| LARS | as a gradient optimizer, but the trace is measured without the learning rate. LARS applies the rate before its trace, so the `full` writer is off by `1/lr`. `full` keeps that error, to stay byte-identical. |
+| `lbfgs` | on a jump: the memory is cleared. With `g_best` and the pair: the stored point and gradient become `x - s` and `g_best - y` with `count = 1`, so the first update forms about `(s, y)` and scales by `s'y / y'y`. Otherwise: the first step's length through `scale_by_first_step` (ADR 0015). |
+| `bfgs`, `dfp` | on a jump: the inverse Hessian becomes `h0 * I`, updated once with the pair by the receiver's own formula. Only a single-array parameter is written. |
+| `trustconstr` | on a jump: `B = I / h0`, updated with the pair, `first` cleared so that scipy's `init_scale="auto"` does not rescale it. The trust radius is `sigma * sqrt(n)`. |
+| `ipopt` | on a jump with `g_best`: `x` and `g_best` become IPOPT's last point, in its scaled units. The memory holds the pair, with `sigma = df * s'y / s's`, or is empty with `sigma = df / h0`. |
+| DE, SHADE, PSO | on a jump: the population is `warm_population`: `x` and the archive rows, distinct, best first, then the gap filled around `x` at sigma (else `s0`). Filled rows have fitness `+inf`. PSO's personal bests are the same rows. |
+| TuRBO, RBF trust region | on a jump: `x` and the archive rows enter the model's ring buffer (rows it holds already drop out), the centre is `x`, the counters reset. With a usable sigma the region's size (`length`, `radius`) is sigma, clipped to the optimizer's bounds. |
+| every other optimizer | `full` on the sanitized bundle |
+
+`h0`, the size of a quasi-Newton receiver's first inverse Hessian, is
+`warm_inverse_curvature(bundle)`. It is the first usable value of:
+
+1. the pair: `s'y / y'y`.
+2. the archive's mean loss gap above `f`: `sigma**2 * d / (2 *
+   mean_gap)`, the inverse of the mean curvature of a quadratic sampled
+   at RMS width sigma per coordinate.
+3. the first step: `sigma / rms(g_best)`, so that the first step
+   `h0 * g` has RMS length sigma.
+
+## Consequences
+
+- No run changes. `full` keeps its writers. A switching loop uses
+  `warm` only after l2co and rl2co call `warm_write_fn` (plan section 8,
+  items 2 and 3).
+- `UpdateClass`, `GradientParts` and `PopulationParts` have one more
+  static field. Random search's `UpdateClass` has no transfer ports, so
+  its `warm_write_fn` is `None` too.
+- `tests/test_warm_transfer.py` holds every switchable registry entry,
+  on both construction paths, to one `warm` switch with each rejected
+  value of the table above. The state keeps its structure, no NaN
+  enters it, and the write equals the write of the documented fallback.
+
+## Not done
+
+- `lbfgsb` and `slsqp` take `x` through the reset only. The plan also
+  asks for their first step, but it lives in scipy's Fortran workspace,
+  which the stepped state holds as packed bits (ADR 0011). Their `warm`
+  writer is the generic one.
+- `ipopt` takes nothing without `g_best`: with no last point, IPOPT
+  wipes its memory on its first update.
+- `bfgs` and `dfp` with a pytree parameter keep their own start.
+- The writers use `archive_g` only through the sanitizer. No receiver
+  reads a per-row gradient yet.
+- The Adam seed holds at the receiver's own count. A receiver with a
+  short history mixes the next gradient in with a large weight, so the
+  seed fades fast. A longer stored count keeps it, but it also changes
+  the receiver's bias-correction schedule.
+- The scale readers are unchanged. TuRBO's and the RBF searcher's
+  readers still read the population spread, not the region's size,
+  because a reader change changes `full`.
+
+## Rejected
+
+- Building `warm` from the `full` writers with a flag. The checks and
+  the clamp then run under `full` too, which must stay byte-identical.
+- Seeding the Adam family with a long count, so that the next gradient
+  hardly moves the moments. It makes the receiver a sign-gradient
+  method of step sigma for about `1 / (1 - b2)` steps, which nobody
+  asked for.

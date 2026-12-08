@@ -53,6 +53,7 @@ from l2co_optimizers._src.core.utils import (
     normalize_key,
 )
 from l2co_optimizers._src.plain_values import resolve_named_learning_rate
+from l2co_optimizers._src.warm_transfer import build_warm_write_fn
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -406,6 +407,9 @@ def optax_update(
     read_fn, write_fn = build_transfer_fns(
         name, FAMILY_GRADIENT, transfer_hyperparameters
     )
+    warm_write_fn = build_warm_write_fn(
+        name, FAMILY_GRADIENT, transfer_hyperparameters
+    )
     switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
 
     return UpdateClass(
@@ -417,6 +421,7 @@ def optax_update(
         family=FAMILY_GRADIENT,
         transfer_read_fn=read_fn,
         transfer_write_fn=write_fn,
+        warm_write_fn=warm_write_fn,
         switch_ports=switch_ports,
     )
 
@@ -501,6 +506,9 @@ def optax_update_extra_kwargs(
     read_fn, write_fn = build_transfer_fns(
         name, FAMILY_GRADIENT, transfer_hyperparameters
     )
+    warm_write_fn = build_warm_write_fn(
+        name, FAMILY_GRADIENT, transfer_hyperparameters
+    )
     switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
 
     return UpdateClass(
@@ -512,6 +520,7 @@ def optax_update_extra_kwargs(
         family=FAMILY_GRADIENT,
         transfer_read_fn=read_fn,
         transfer_write_fn=write_fn,
+        warm_write_fn=warm_write_fn,
         switch_ports=switch_ports,
         max_fevals_per_step=max_fevals_per_step,
     )

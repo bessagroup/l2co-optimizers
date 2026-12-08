@@ -101,6 +101,7 @@ from l2co_optimizers._src.scipy_implementations import (
     _loss_at,
     _np_bounds,
 )
+from l2co_optimizers._src.warm_transfer import build_warm_write_fn
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -859,6 +860,7 @@ def _stepped_update(
     a transform that asks for one (trust-constr, ADR 0013).
     """
     read_fn, write_fn = build_transfer_fns(name, FAMILY_GRADIENT)
+    warm_write_fn = build_warm_write_fn(name, FAMILY_GRADIENT)
     switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
     model_params, _ = eqx.partition(model, eqx.is_inexact_array)
     _, unravel = ravel_pytree(model_params)
@@ -909,6 +911,7 @@ def _stepped_update(
         family=FAMILY_GRADIENT,
         transfer_read_fn=read_fn,
         transfer_write_fn=write_fn,
+        warm_write_fn=warm_write_fn,
         switch_ports=switch_ports,
     )
 

@@ -56,6 +56,13 @@ from jax.tree_util import Partial
 from jaxtyping import Array, Bool, Float, Int, PyTree
 
 # Local
+from l2co_optimizers._src.core.state_transfer import (
+    TransferBundle,
+    _flat,
+    warm_gradient_present,
+    warm_inverse_curvature,
+    warm_pair_present,
+)
 from l2co_optimizers._src.core.typing import LossFunction, StopFunction
 from l2co_optimizers._src.core.update_class import UpdateClass
 from l2co_optimizers._src.exact_hessian import HessianFn, checked_hessian
@@ -326,6 +333,77 @@ def _lbfgs_update(st: IpoptState) -> IpoptState:
         last_g=g,
         have_last=jnp.array(True),
     )
+
+
+def warm_seed(st: PyTree, bundle: TransferBundle) -> PyTree:
+    """Seed IPOPT's limited-memory Hessian under ``warm`` (ADR 0016).
+
+    IPOPT forms each pair on the next iteration from the last accepted
+    point and its gradient, and wipes its memory when it has none. On a
+    jump with a usable ``g_best`` the state takes ``x`` and ``g_best`` as
+    that last point, in IPOPT's scaled units: the objective scale
+    ``df`` is computed from ``g_best`` as the first evaluation computes
+    it from the gradient there. The memory then holds the secant pair
+    when it is usable, with ``sigma = df * s'y / s's``, and is otherwise
+    empty with ``sigma = df / h0``
+    (:func:`~l2co_optimizers._src.core.state_transfer.warm_inverse_curvature`),
+    so the first step has RMS length sigma when ``h0`` came from it.
+    Without ``g_best`` the state is unchanged: the first evaluation
+    measures the gradient. A state of the casadi variant (a box, or an
+    exact Hessian on a ``pass_rng`` loss) is returned unchanged.
+
+    Parameters
+    ----------
+    st : PyTree
+        The receiver's state.
+    bundle : TransferBundle
+        A sanitized bundle.
+
+    Returns
+    -------
+    PyTree
+        The seeded state.
+    """
+    if not isinstance(st, IpoptState):
+        return st
+    dtype = st.xa.dtype
+    apply = jnp.asarray(bundle.moves_iterate) & warm_gradient_present(bundle)
+    g = jnp.where(apply, _flat(bundle.g_best), 0.0).astype(dtype)
+    x = jnp.where(apply, _flat(bundle.x), st.last_x).astype(dtype)
+    gmax = jnp.max(jnp.abs(g))
+    df = jnp.maximum(
+        jnp.where(
+            gmax > _NLP_SCALING_MAX_GRADIENT,
+            _NLP_SCALING_MAX_GRADIENT / jnp.where(gmax > 0, gmax, 1.0),
+            1.0,
+        ),
+        _NLP_SCALING_MIN_VALUE,
+    ).astype(dtype)
+
+    pair_ok = warm_pair_present(bundle)
+    s = jnp.where(pair_ok, _flat(bundle.last_step), 0.0).astype(dtype)
+    y = df * jnp.where(pair_ok, _flat(bundle.last_grad_change), 0.0).astype(
+        dtype
+    )
+    h0, h_ok = warm_inverse_curvature(bundle)
+    pair_sigma = jnp.dot(s, y) / jnp.where(pair_ok, jnp.dot(s, s), 1.0)
+    sigma = jnp.where(pair_ok, pair_sigma, jnp.where(h_ok, df / h0, 1.0))
+    sigma = jnp.clip(
+        sigma, _LIMITED_MEMORY_INIT_VAL_MIN, _LIMITED_MEMORY_INIT_VAL_MAX
+    ).astype(st.sigma.dtype)
+    zero = jnp.zeros_like(st.Sm)
+    seeded = _replace(
+        st,
+        Sm=jnp.where(pair_ok, zero.at[0].set(s), zero),
+        Ym=jnp.where(pair_ok, zero.at[0].set(y), zero),
+        k=jnp.where(pair_ok, 1, 0).astype(st.k.dtype),
+        sigma=sigma,
+        last_x=x,
+        last_g=df * g,
+        have_last=jnp.array(True),
+        skipped=jnp.zeros_like(st.skipped),
+    )
+    return _select(apply, seeded, st)
 
 
 def _lbfgs_direction(st: IpoptState) -> Array:
