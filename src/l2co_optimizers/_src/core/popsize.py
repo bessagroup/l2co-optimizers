@@ -13,6 +13,8 @@ turns either form into a concrete ``int``.
 # Standard
 from __future__ import annotations
 
+import math
+
 # Third-party
 import equinox as eqx
 import jax.numpy as jnp
@@ -121,7 +123,9 @@ def shade_popsize(dimensionality: int) -> int:
     return max(10, variable_popsize(dimensionality))
 
 
-def resolve_popsize(popsize: PopSize, model: PyTree) -> int:
+def resolve_popsize(
+    popsize: PopSize, model: PyTree, factor: float | None = None
+) -> int:
     """Coerce a :data:`PopSize` (int or callable) to a concrete ``int``.
 
     Parameters
@@ -132,12 +136,74 @@ def resolve_popsize(popsize: PopSize, model: PyTree) -> int:
     model : PyTree
         Model whose :func:`count_parameters` is passed to ``popsize``
         when it is callable.
+    factor : float or None, optional
+        A multiple of the default population size, the
+        ``popsize_factor`` hyperparameter. ``None`` (the default) keeps
+        ``popsize`` as it is. Otherwise ``popsize`` must be the callable
+        default, and the result is :func:`scale_popsize` of it.
 
     Returns
     -------
     int
         The resolved population size.
+
+    Raises
+    ------
+    ValueError
+        If ``factor`` is given together with a literal ``popsize``: a
+        factor scales the dimension-dependent default, so a fixed size
+        and a factor contradict each other.
     """
+    if factor is not None:
+        if not callable(popsize):
+            raise ValueError(
+                f"popsize_factor={factor} scales the default population "
+                f"size, so it cannot be combined with popsize={popsize}. "
+                f"Set one of them."
+            )
+        return scale_popsize(
+            int(popsize(count_parameters(model))),
+            factor,
+            even=popsize is variable_popsize_even,
+        )
     if callable(popsize):
         return int(popsize(count_parameters(model)))
     return int(popsize)
+
+
+def scale_popsize(default: int, factor: float, *, even: bool = False) -> int:
+    """Scale a default population size by ``factor``, rounded down.
+
+    The rule of the ``popsize_factor`` hyperparameter:
+    ``max(2, floor(factor * default))``. A population needs two members
+    for any EvoSax update, so a small factor never goes below 2. For an
+    algorithm that requires an even population size (its default is
+    :func:`variable_popsize_even`), the result is also rounded down to an
+    even number, again at least 2.
+
+    Parameters
+    ----------
+    default : int
+        The default population size at the problem's dimensionality,
+        for example ``variable_popsize(d)``.
+    factor : float
+        The multiple, greater than 0. ``1`` returns ``default``.
+    even : bool, optional
+        Round the result down to an even number. Defaults to ``False``.
+
+    Returns
+    -------
+    int
+        The scaled population size.
+
+    Raises
+    ------
+    ValueError
+        If ``factor`` is not greater than 0.
+    """
+    if not factor > 0:
+        raise ValueError(f"popsize_factor must be > 0, got {factor}.")
+    scaled = max(2, math.floor(factor * default))
+    if even:
+        scaled = max(2, scaled - scaled % 2)
+    return scaled

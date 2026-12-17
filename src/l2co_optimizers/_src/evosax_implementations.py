@@ -14,7 +14,8 @@ except for the algorithms in :data:`_EVEN_POPSIZE_REQUIRED`, which are
 bound to :func:`l2co_optimizers._src.core.popsize.variable_popsize_even`
 because they require an even population size. The caller can override
 either default by supplying ``popsize`` in the ``OptimizationStep``
-hyperparameters.
+hyperparameters, or scale it by supplying ``popsize_factor``, which keeps
+the population size dependent on the dimensionality.
 """
 
 #                                                                       Modules
@@ -370,6 +371,7 @@ def evosax_distribution_update(
     optimizer: type[DistributionBasedAlgorithm],
     opt_hash: int,
     popsize: PopSize = variable_popsize,
+    popsize_factor: float | None = None,
     bounded: tuple[float | None, float | None] | None = (None, None),
     stop_fn: StopFunction | None = None,
     name: str = "",
@@ -396,6 +398,16 @@ def evosax_distribution_update(
         Population size; either an integer or a callable taking the
         ``Task`` and returning an integer. Defaults to
         :func:`variable_popsize` (``int(4 + 3 * log(d))``).
+    popsize_factor : float or None, optional
+        A multiple of the default population size:
+        ``max(2, floor(popsize_factor * default))``, rounded down to an
+        even number for the algorithms that need one (see
+        :func:`~l2co_optimizers._src.core.popsize.scale_popsize`).
+        Unlike an explicit ``popsize``, the result still follows the
+        problem's dimensionality, so one ``OptimizationStep`` gives, for
+        example, twice the default at every ``d``. ``None`` (the
+        default) leaves ``popsize`` as it is. Cannot be combined with an
+        integer ``popsize``.
     bounded : tuple[float | None, float | None] or None, optional
         Box bounds applied to parameters after each step. Defaults to
         ``(None, None)``; ``None``, or ``None`` on one side, leaves that
@@ -422,7 +434,7 @@ def evosax_distribution_update(
     UpdateClass
         Configured optimizer wrapper.
     """
-    popsize = resolve_popsize(popsize, model)
+    popsize = resolve_popsize(popsize, model, factor=popsize_factor)
     params, static = eqx.partition(model, eqx.is_inexact_array)
 
     # Plain std_schedule / inner learning_rate values go to the constructor
@@ -486,6 +498,7 @@ def evosax_population_update(
     optimizer: type[PopulationBasedAlgorithm],
     opt_hash: int,
     popsize: PopSize = variable_popsize,
+    popsize_factor: float | None = None,
     bounded: tuple[float | None, float | None] | None = (None, None),
     stop_fn: StopFunction | None = None,
     name: str = "",
@@ -512,6 +525,16 @@ def evosax_population_update(
         Population size; either an integer or a callable taking the
         ``Task`` and returning an integer. Defaults to
         :func:`variable_popsize` (``int(4 + 3 * log(d))``).
+    popsize_factor : float or None, optional
+        A multiple of the default population size:
+        ``max(2, floor(popsize_factor * default))``, rounded down to an
+        even number for the algorithms that need one (see
+        :func:`~l2co_optimizers._src.core.popsize.scale_popsize`).
+        Unlike an explicit ``popsize``, the result still follows the
+        problem's dimensionality, so one ``OptimizationStep`` gives, for
+        example, twice the default at every ``d``. ``None`` (the
+        default) leaves ``popsize`` as it is. Cannot be combined with an
+        integer ``popsize``.
     bounded : tuple[float | None, float | None] or None, optional
         Box bounds applied to parameters after each step. Defaults to
         ``(None, None)``; ``None``, or ``None`` on one side, leaves that
@@ -538,7 +561,7 @@ def evosax_population_update(
     UpdateClass
         Configured optimizer wrapper.
     """
-    popsize = resolve_popsize(popsize, model)
+    popsize = resolve_popsize(popsize, model, factor=popsize_factor)
     params, static = eqx.partition(model, eqx.is_inexact_array)
 
     # Plain std_schedule / inner learning_rate values go to the constructor
