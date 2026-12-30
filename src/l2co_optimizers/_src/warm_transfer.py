@@ -2,7 +2,7 @@
 
 ``full``, the handshake every switch used before, hands the incoming
 optimizer a point and a scale. ``warm`` also hands it what the run saw:
-the gradient at the best point, the best points it evaluated (an
+the gradient at the point handed over, good points it evaluated (an
 archive) and the last secant pair. Each optimizer gets one ``warm``
 writer, built here at construction time like its ``full`` writer:
 
@@ -654,6 +654,20 @@ def _flat_rows(archive: PyTree, rows: int) -> Array:
     )
 
 
+def _x_then_best(valid: Array, fitness: Array, count: int) -> Array:
+    """Indices of ``count`` candidates: ``x`` and the best others.
+
+    Candidate 0 is ``x``, the point the switch starts from. It is the
+    run's last point, so more than ``count`` archive rows can beat it;
+    it still takes one place when it is valid. The indices come best
+    first, valid ones before the rest.
+    """
+    ranked = jnp.where(valid, fitness, jnp.inf)
+    x_first = ranked.at[0].set(jnp.where(valid[0], -jnp.inf, jnp.inf))
+    chosen = jnp.sort(jnp.argsort(x_first, stable=True)[:count])
+    return chosen[jnp.argsort(ranked[chosen], stable=True)]
+
+
 def warm_population(
     bundle: TransferBundle,
     popsize: int,
@@ -663,8 +677,10 @@ def warm_population(
     """The population a ``warm`` switch seeds DE, SHADE and PSO with.
 
     The candidates are ``x`` and the archive rows. Rejected rows and rows
-    bitwise equal to an earlier candidate drop out, and the rest are
-    taken best first, up to ``popsize``. The gap is filled around ``x``
+    bitwise equal to an earlier candidate drop out. ``x`` always takes a
+    place, also when ``popsize`` archive rows are better, and the best
+    of the rest take the others, up to ``popsize`` rows in total, best
+    first. The gap is filled around ``x``
     with ``x + scale * N(0, I)``, where ``scale`` is sigma, or the init
     scale ``s0`` when sigma is absent. Filled rows have fitness ``+inf``:
     nothing measured them, and the caller that evaluates the population
@@ -721,8 +737,7 @@ def warm_population(
     duplicate = jnp.any(same & earlier & valid[None, :], axis=1)
     valid = valid & ~duplicate & jnp.asarray(bundle.moves_iterate)
 
-    order = jnp.argsort(jnp.where(valid, fitness, jnp.inf), stable=True)
-    take = order[:popsize]
+    take = _x_then_best(valid, fitness, popsize)
     seeded = jnp.arange(popsize) < jnp.minimum(jnp.sum(valid), popsize)
     scale, _ = _seed_scale(bundle, s0)
     fill = x[None] + scale * jr.normal(key, (popsize, num_dims))
@@ -736,8 +751,9 @@ def _population_writer(full_write: Callable, personal_best: bool) -> Callable:
 
     On a jump the stored population and fitness become
     :func:`warm_population`'s rows; PSO's personal bests become the same
-    rows. ``best_solution`` and ``best_fitness`` take ``x`` and ``f``
-    when they are better. Without a jump the receiver keeps its
+    rows. ``best_solution`` and ``best_fitness`` take the best of those
+    rows when it is better: that can be an archive row, because ``x`` is
+    the run's last point. Without a jump the receiver keeps its
     population, and only the ``full`` writer's scale write applies.
     """
 
@@ -774,14 +790,48 @@ def _population_writer(full_write: Callable, personal_best: bool) -> Callable:
         best = getattr(opt_state, "best_fitness", None)
         best_x = getattr(opt_state, "best_solution", None)
         if best is not None and best_x is not None:
-            better = jumping & (bundle.f < best)
+            # Rows come best first, so row 0 is the best one handed over.
+            better = jumping & (row_fitness[0] < best)
             updates["best_solution"] = jnp.where(
-                better, jnp.reshape(_flat(bundle.x), best_x.shape), best_x
+                better, jnp.reshape(rows[0], best_x.shape), best_x
             ).astype(best_x.dtype)
-            updates["best_fitness"] = jnp.where(better, bundle.f, best).astype(
-                best.dtype
-            )
+            updates["best_fitness"] = jnp.where(
+                better, row_fitness[0], best
+            ).astype(best.dtype)
         return opt_state.replace(**updates)
+
+    return write
+
+
+def _incumbent_writer(full_write: Callable) -> Callable:
+    """Move the point an optimizer compares or returns to onto ``x``.
+
+    Gradientless descent and hill climbing set their mean to the best
+    point *they* recorded after every generation, simulated annealing
+    accepts against the loss it recorded, and iAMaLGaM counts an
+    improvement against its own best loss. If a returning receiver keeps
+    a better record from an older place, the search jumps back there
+    after one generation, or reads every step from ``x`` as a failure.
+    So on a jump the recorded point and loss become ``x`` and ``f``.
+    """
+
+    def write(bundle, opt_state, key, s0):
+        del key, s0
+        opt_state = full_write(bundle, opt_state)
+        jumping = jnp.asarray(bundle.moves_iterate)
+        updates = {}
+        for field, value in (
+            ("best_solution_shaped", _flat(bundle.x)),
+            ("best_fitness_shaped", bundle.f),
+            ("fitness", bundle.f),
+        ):
+            old = getattr(opt_state, field, None)
+            if old is not None:
+                old = jnp.asarray(old)
+                updates[field] = jnp.where(jumping, value, old).astype(
+                    old.dtype
+                )
+        return opt_state.replace(**updates) if updates else opt_state
 
     return write
 
@@ -793,7 +843,8 @@ def _trust_region_writer(
 
     On a jump ``x`` and the valid archive rows, best first, enter the
     model's ring buffer: rows already in it, or repeated, drop out, and
-    at most the buffer's capacity enter. The centre becomes ``x`` and the
+    at most the buffer's capacity enter, ``x`` among them. The centre
+    becomes ``x`` and the
     success and failure counters reset. With a usable sigma the region's
     size (TuRBO's ``length``, the RBF searcher's ``radius``: both the
     per-coordinate width of the candidate draws) becomes sigma, clipped
@@ -834,9 +885,8 @@ def _trust_region_writer(
         known = jnp.all(candidates[:, None, :] == archive[None, :, :], axis=-1)
         valid = valid & ~jnp.any(known & held[None, :], axis=1) & jumping
 
-        order = jnp.argsort(jnp.where(valid, fitness, jnp.inf), stable=True)
         count = min(n, capacity)
-        take = order[:count]
+        take = _x_then_best(valid, fitness, count)
         n_new = jnp.minimum(jnp.sum(valid), count)
         index = opt_state.archive_index
         slots = jnp.mod(index + jnp.arange(count), capacity)
@@ -894,6 +944,11 @@ WARM_WRITERS: dict[str, str] = {
     "differentialevolution": "population",
     "shade": "population",
     "pso": "population_best",
+    "gradientlessdescent": "incumbent",
+    "hillclimbing": "incumbent",
+    "simulatedannealing": "incumbent",
+    "iamalgamfull": "incumbent",
+    "iamalgamunivariate": "incumbent",
     "turbo": "turbo",
     "rbftrustregion": "rbftrustregion",
 }
@@ -973,6 +1028,8 @@ def build_warm_write_fn(
         writer = _population_writer(
             full_write, personal_best=kind == "population_best"
         )
+    elif kind == "incumbent":
+        writer = _incumbent_writer(full_write)
     elif kind == "turbo":
         writer = _trust_region_writer(
             full_write,

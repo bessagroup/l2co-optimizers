@@ -213,10 +213,15 @@ class TransferBundle(eqx.Module):
     Attributes
     ----------
     x : PyTree
-        Best parameters seen so far, shaped as one solution (no leading
-        population axis).
+        The point handed over, shaped as one solution (no leading
+        population axis). Under ``full`` it is the run's best point.
+        Under ``warm`` it is the outgoing optimizer's *last* point: the
+        last evaluated iterate of a gradient optimizer, the best row of
+        a population optimizer's last generation (ADR 0016, l2co ADR
+        0031). A ``warm`` writer therefore never assumes that no better
+        point is known.
     f : Float[Array, ""]
-        Loss at ``x``.
+        The measured loss at ``x``.
     sigma : Float[Array, ""]
         Characteristic scale of the outgoing optimizer's search: the RMS
         per-coordinate standard deviation for a sampler, the RMS step
@@ -258,14 +263,15 @@ class TransferBundle(eqx.Module):
         ``diag_step`` warm start reads it: the general handshake carries
         no shape (``l2co ADR 0013``), and no writer here reads it.
     g_best : PyTree
-        The gradient at ``x``, with the structure of ``x``. All NaN when
-        the run has none, which is the default. Only the ``warm``
-        writers read it (ADR 0016).
+        The gradient at ``x``, with the structure of ``x``: under
+        ``warm`` that is the last point, not the run's best one, so the
+        name is historical. All NaN when the run has none, which is the
+        default. Only the ``warm`` writers read it (ADR 0016).
     archive_x : PyTree
         Up to ``K`` points the run evaluated, best first, each with the
         structure of ``x`` and a leading axis of ``K``. A row that is all
         NaN is empty. The default has ``K = 0``. Only the ``warm``
-        writers read it (ADR 0016).
+        writers read it (ADR 0016). A row can be better than ``x``.
     archive_f : Float[Array, " K"]
         The loss at each row of ``archive_x``; NaN for an empty row.
     archive_g : PyTree
@@ -1921,11 +1927,14 @@ def warm_inverse_curvature(bundle: TransferBundle) -> tuple[Array, Array]:
     Read from a sanitized bundle, in this order (ADR 0016):
 
     1. the secant pair: ``h0 = s'y / y'y``, the usual L-BFGS scaling;
-    2. the archive's mean loss gap above ``f``: for a quadratic sampled
-       around its minimum at RMS width ``sigma`` per coordinate the mean
-       gap is ``sigma**2 * tr(A) / 2``, so ``h0 = sigma**2 * d / (2 *
-       mean_df)`` is the inverse of the mean curvature. Only rows above
-       ``f`` count, and it needs a usable sigma;
+    2. the archive's mean loss gap above the lowest loss handed over
+       (``f`` or an archive row, whichever is lower): for a quadratic
+       sampled around its minimum at RMS width ``sigma`` per coordinate
+       the mean gap is ``sigma**2 * tr(A) / 2``, so ``h0 = sigma**2 * d
+       / (2 * mean_df)`` is the inverse of the mean curvature. Only rows
+       above that loss count, and it needs a usable sigma. ``f`` alone
+       is no reference: ``x`` is the run's last point, and after a stall
+       most rows lie below it;
     3. the first step: ``h0 = sigma / rms(g_best)``, so that the first
        quasi-Newton step ``h0 * g`` has RMS length ``sigma``.
 
@@ -1948,8 +1957,14 @@ def warm_inverse_curvature(bundle: TransferBundle) -> tuple[Array, Array]:
     sigma = jnp.asarray(bundle.sigma, dtype=float)
     sigma_ok = warm_sigma_present(bundle)
     num_dims = _flat(bundle.x).shape[0]
-    gaps = jnp.asarray(bundle.archive_f, dtype=float) - bundle.f
-    above = warm_archive_rows(bundle) & jnp.isfinite(gaps) & (gaps > 0.0)
+    archive_f = jnp.asarray(bundle.archive_f, dtype=float)
+    rows_ok = warm_archive_rows(bundle)
+    lowest = jnp.minimum(
+        bundle.f,
+        jnp.min(jnp.where(rows_ok, archive_f, jnp.inf), initial=jnp.inf),
+    )
+    gaps = archive_f - lowest
+    above = rows_ok & jnp.isfinite(gaps) & (gaps > 0.0)
     n_above = jnp.sum(above)
     mean_gap = jnp.sum(jnp.where(above, gaps, 0.0)) / jnp.maximum(n_above, 1)
     h_gap = sigma**2 * num_dims / (2.0 * jnp.where(n_above > 0, mean_gap, 1.0))
