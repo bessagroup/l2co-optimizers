@@ -445,6 +445,68 @@ ADR 0018 puts the shape in the `warm` transfer state. It changes two points
 of "Shapes from step pairs": the residual limit is 0.25, and the directions
 come from BFGS updates of the pairs.
 
+### PGPE and DES have a rate, and Rprop has no shape
+
+This section replaces three statements above: "none" for PGPE and DES in the
+tables, the open question about their rates, and Rprop's `step_sizes` as a mix
+of curvature and distance (box card #382).
+
+**DES.** Its `_tell` sets `std + lr_std * (new - std)`, where `new` is the
+weighted width of the samples. This is a moving average, so the rate is
+`lr_std` (0.1 by default).
+
+**PGPE.** Its `_tell` changes each `std` by a factor. PGPE ranks the losses
+from -0.5 to 0.5. When these ranks are rescaled to weights with sum 1, as in
+SNES, one update replaces `std_lr` of the variance (0.1 by default). The limit
+of 20% on the change of `std` is out of reach in practice at the defaults.
+
+**The slope test.** The reading is the squared width. The function is a
+quadratic at d = 10 with curvatures from 1 to 10⁴, the optimum is at zero, and
+the settings are the defaults. The table gives the median slope over 20 starts,
+with the 10% and 90% quantiles at 300 updates. On the rotated function the
+curvature is the diagonal of the Hessian, which spans only a factor 7.5.
+
+| Optimizer | Function | 10 updates | 100 | 300 | 1000 |
+|---|---|---|---|---|---|
+| des | separable | -0.09 | -0.73 | -1.00 (-1.04, -0.97) | -0.99 |
+| des | rotated | -0.09 | -0.63 | -0.81 (-1.02, -0.58) | -0.91 |
+| pgpe | separable | -0.04 | -0.44 | -0.96 (-1.00, -0.92) | -1.00 |
+| pgpe | rotated | -0.06 | -0.57 | -0.87 (-1.06, -0.62) | -0.98 |
+| simplees, for comparison | separable | -0.07 | -0.60 | -0.99 (-1.02, -0.96) | -1.00 |
+| snes, for comparison | separable | -0.23 | -0.99 | -1.02 (-1.06, -0.94) | -1.01 |
+
+The unit is right: both reach -1. The evidence threshold opens at 10 updates,
+when the slope is still near 0. This is also true for SimpleES and SNES, so
+"at 1 adaptation time the slope must already be close to -1" holds for none of
+the four. An early shape is too round. It does not point the wrong way.
+
+**Rprop fails the test.** The same function, with 400 starts and a learning
+rate of 1e-3. The table gives the median, and the 10% and 90% quantiles.
+
+| Function | 20 updates | 100 | 300 |
+|---|---|---|---|
+| separable | 0.00 (-0.23, 0.23) | -0.01 (-0.41, 0.40) | 0.00 (-0.03, 0.03) |
+| rotated | 0.00 (-0.67, 0.41) | -1.02 (-2.99, 0.80) | -1.80 (-3.99, 0.88) |
+
+Rprop uses only the signs of the gradient. On a separable function the sign of
+a coordinate says on which side of the optimum it is, for every curvature. The
+step sizes are therefore bit for bit the same as on a sphere, and they show
+only the distance to go. On a rotated function the coordinates disturb each
+other. The slope then depends on the start more than on the curvature. So Rprop
+keeps no shape reader.
+
+A trial of the curvature record on Rprop, with 200 starts and
+`shape_from_pairs` on the last 10 steps, gave this result. On the separable
+function the diagonal is exact from 10 steps (slope -1.00). On the rotated
+function the diagonal is mostly rejected, and the distance to the true inverse
+Hessian goes from 9.3 to 8.6 after 100 steps.
+
+The user decided on 2026-12-30 that Rprop sends no shape. The record gains
+little on rotated functions. A slot that only a returning Rprop reads does not
+help other receivers, and its distances to go can be out of date.
+
+`tests/test_shape_slope.py` holds these results.
+
 ## Considered options
 
 - *Take shape only from optimizers that already hold one.* Rejected.
