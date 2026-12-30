@@ -84,7 +84,7 @@ optimizer sees (the **handshake**) is l2co's switching layer (l2co ADR
 How much more curved the landscape is along some directions than
 along others, with the overall size removed: an inverse-curvature
 metric normalised so the geometric mean of its stretches is 1
-(`docs/adr/0012`).
+(`docs/adr/0012`). A `warm` switch carries it (`docs/adr/0018`).
 _Avoid_: curvature (which has a size), covariance, metric,
 preconditioner
 

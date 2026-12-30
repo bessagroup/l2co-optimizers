@@ -439,6 +439,12 @@ These checks must pass before the shape ports ship.
   through `optax.tree.get`, must look through the record's wrapper when
   the record is on.
 
+## Update 2026-12-30
+
+ADR 0018 puts the shape in the `warm` transfer state. It changes two points
+of "Shapes from step pairs": the residual limit is 0.25, and the directions
+come from BFGS updates of the pairs.
+
 ## Considered options
 
 - *Take shape only from optimizers that already hold one.* Rejected.

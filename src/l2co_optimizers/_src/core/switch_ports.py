@@ -35,14 +35,26 @@ from collections.abc import Callable
 
 # Third-party
 import equinox as eqx
+import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Bool, Float, PyTree
+import optax
+from jaxtyping import Array, Float, PyTree
 
 # Local
+from l2co_optimizers._src.core.secant_pairs import shape_from_pairs
+from l2co_optimizers._src.core.shape import (
+    DIRECTION_THRESHOLD,
+    EIGENVALUE_FLOOR,
+    Shape,
+    gate_shape,
+)
 from l2co_optimizers._src.core.state_transfer import (
     FAMILY_DISTRIBUTION,
     FAMILY_GRADIENT,
     FAMILY_POPULATION,
+    _flat,
+    _num_dims,
+    flat_rows,
     transfer_spec_for,
 )
 
@@ -57,112 +69,8 @@ __all__ = [
     "Shape",
     "SwitchPorts",
     "build_switch_ports",
+    "read_shape_absent",
 ]
-
-#: A direction is reported only if its stretch differs from 1 by more
-#: than this factor. Provisional: ADR 0012's slope test fixes it.
-DIRECTION_THRESHOLD = 1.5
-
-#: Eigenvalues below this fraction of the largest are floored before a
-#: shape is formed: "not curved upward" is treated as "very flat"
-#: (ADR 0012).
-EIGENVALUE_FLOOR = 1e-6
-
-
-class Shape(eqx.Module):
-    """A search shape in the one unit every optimizer reads into.
-
-    The shape is ``D (I + sum_i (s_i - 1) u_i u_iᵀ) D`` with determinant
-    1 -- the geometric mean of its stretches is 1, so it carries no size
-    -- and :attr:`scale` is the width it pairs with: ``scale²`` times the
-    shape is the covariance-like spread the optimizer searches with.
-    ``u_0`` is the widest direction relative to the diagonal and ``u_1``
-    the narrowest; both are unit vectors after scaling by the diagonal.
-    See ADR 0012.
-
-    :attr:`scale` is a geometric-mean width. The scale readers in
-    :mod:`state_transfer` report an RMS width instead, which on an
-    ill-conditioned search can be orders of magnitude larger; only this
-    one pairs with a determinant-1 shape.
-
-    Attributes
-    ----------
-    scale : Float[Array, ""]
-        Geometric-mean width the shape pairs with.
-    diagonal : Float[Array, " d"]
-        ``D``, a length-like factor per coordinate. All ones when the
-        diagonal was not measured.
-    directions : Float[Array, "2 d"]
-        The widest and the narrowest direction.
-    stretches : Float[Array, " 2"]
-        Their stretches relative to the diagonal: ``>= 1`` for the
-        widest, ``<= 1`` for the narrowest, exactly 1 where absent.
-    has_diagonal : Bool[Array, ""]
-        Whether the diagonal was measured.
-    has_direction : Bool[Array, " 2"]
-        Whether each direction was found.
-    """
-
-    scale: Float[Array, ""]
-    diagonal: Float[Array, " d"]
-    directions: Float[Array, "2 d"]
-    stretches: Float[Array, " 2"]
-    has_diagonal: Bool[Array, ""]
-    has_direction: Bool[Array, " 2"]
-
-    @classmethod
-    def neutral(cls, num_dims: int, scale: Float[Array, ""]) -> Shape:
-        """The shape with no preferred direction, at ``scale``.
-
-        Parameters
-        ----------
-        num_dims : int
-            Dimensionality.
-        scale : Float[Array, ""]
-            Width it pairs with.
-
-        Returns
-        -------
-        Shape
-            Every stretch equal to 1.
-        """
-        return cls(
-            scale=jnp.asarray(scale, dtype=float),
-            diagonal=jnp.ones(num_dims),
-            directions=jnp.zeros((2, num_dims)),
-            stretches=jnp.ones(2),
-            has_diagonal=jnp.asarray(False),
-            has_direction=jnp.zeros(2, dtype=bool),
-        )
-
-    def distance(self, offset: Float[Array, " d"]) -> Float[Array, ""]:
-        """How far ``offset`` reaches, in this shape's own widths.
-
-        The Mahalanobis distance in the shape's metric at :attr:`scale`,
-        divided by ``sqrt(d)`` so that it is per coordinate, like a
-        scale: for a neutral shape it is the RMS of ``offset`` over the
-        scale. Along a direction the shape says is wide the same offset
-        counts for less, across it for more (l2co ADR 0022).
-
-        Parameters
-        ----------
-        offset : Float[Array, " d"]
-            Flat displacement from where the shape was measured.
-
-        Returns
-        -------
-        Float[Array, ""]
-            Distance in widths.
-        """
-        y = jnp.ravel(offset) / (self.scale * self.diagonal)
-        along = self.directions @ y
-        # (I + sum (s - 1) u uᵀ)⁻¹ = I + sum (1/s - 1) u uᵀ, the u_i
-        # being orthonormal.
-        correction = jnp.where(
-            self.has_direction, (1.0 / self.stretches - 1.0) * along**2, 0.0
-        )
-        squared = jnp.sum(y**2) + jnp.sum(correction)
-        return jnp.sqrt(jnp.maximum(squared, 0.0) / y.shape[0])
 
 
 def _from_widths(widths: Float[Array, " d"]) -> Shape:
@@ -340,6 +248,92 @@ SHAPE_READERS: dict[str, Callable[[PyTree], Shape]] = {
 """Shape readers by kind, each verified against the algorithm's ``_ask``."""
 
 
+def _read_pairs(opt_state: PyTree) -> Shape:
+    """L-BFGS: the shape its memory of step pairs describes."""
+    memory = optax.tree.get(opt_state, "diff_params_memory")
+    rows = jax.tree.leaves(memory)[0].shape[0]
+    # The next update writes slot ``count - 1``: the oldest pair is there.
+    count = jnp.reshape(optax.tree.get(opt_state, "count"), ())
+    order = (count - 1 + jnp.arange(rows)) % rows
+    changes = optax.tree.get(opt_state, "diff_updates_memory")
+    return shape_from_pairs(
+        flat_rows(memory, rows)[order],
+        flat_rows(changes, rows)[order],
+        _flat(optax.tree.get(opt_state, "params")),
+    )
+
+
+#                                                  The shape a switch carries
+# =============================================================================
+
+
+def read_shape_absent(opt_state: PyTree, x: PyTree) -> Shape:
+    """Report no shape: the reader of an optimizer that has none.
+
+    Parameters
+    ----------
+    opt_state : PyTree
+        Ignored.
+    x : PyTree
+        One solution, for the dimensionality.
+
+    Returns
+    -------
+    Shape
+        The neutral shape, with no part present.
+    """
+    del opt_state
+    return Shape.neutral(_num_dims(x), jnp.asarray(1.0))
+
+
+def _as_bundle_shape(shape: Shape) -> Shape:
+    """Every float leaf in the default float dtype.
+
+    The readers of a menu are the branches of one ``lax.switch``, whose
+    outputs must agree in dtype.
+    """
+    return jax.tree.map(
+        lambda leaf: (
+            leaf if leaf.dtype == bool else jnp.asarray(leaf, dtype=float)
+        ),
+        shape,
+    )
+
+
+def _make_evident_reader(
+    read_shape: Callable, rates: tuple[float, float]
+) -> Callable:
+    """``read(opt_state, x) -> Shape`` with the hardly adapted parts gone.
+
+    A part counts as learned when updates times its evidence rate is at
+    least 1 (ADR 0012). ``generation_counter`` counts the updates since
+    the optimizer's last ``init``.
+    """
+
+    def read(opt_state: PyTree, x: PyTree) -> Shape:
+        del x
+        updates = jnp.asarray(opt_state.generation_counter, dtype=float)
+        shape = gate_shape(
+            read_shape(opt_state),
+            updates * rates[0] >= 1.0,
+            updates * rates[1] >= 1.0,
+        )
+        return _as_bundle_shape(shape)
+
+    return read
+
+
+def _read_pairs_or_absent(opt_state: PyTree, x: PyTree) -> Shape:
+    """L-BFGS's shape for the bundle.
+
+    ``lbfgs`` with ``popsize`` m > 1 holds m independent runs. They have
+    no shape in common, so it reports none.
+    """
+    if jnp.ndim(optax.tree.get(opt_state, "count")) > 0:
+        return read_shape_absent(opt_state, x)
+    return _as_bundle_shape(_read_pairs(opt_state))
+
+
 def _scale_std(state: PyTree, factor: Array) -> PyTree:
     return state.replace(std=jnp.asarray(state.std, dtype=float) * factor)
 
@@ -492,7 +486,8 @@ class SwitchPorts(eqx.Module):
         it (ADR 0012: no rate, no reader).
     shape_rates : tuple[float, float] or None
         Fraction of the diagonal and of a direction one update replaces.
-        Set exactly when :attr:`read_shape` is.
+        Set exactly when :attr:`read_shape` is, except for ``lbfgs``: its
+        evidence is the number of step pairs, which its reader checks.
     restart : Callable
         ``restart(old_state, fresh_state) -> state``. Given the
         optimizer's fresh ``init`` at the restart point, keeps what the
@@ -504,7 +499,13 @@ class SwitchPorts(eqx.Module):
         learned shape, keep the width. Takes the shape fields from the
         optimizer's fresh ``init`` and rescales its scale so the
         geometric-mean width is unchanged. Set exactly when
-        :attr:`read_shape` is.
+        :attr:`shape_rates` is.
+    read_bundle_shape : Callable
+        ``read_bundle_shape(opt_state, x) -> Shape``, the shape a
+        ``warm`` switch carries (ADR 0018): :attr:`read_shape` without
+        the parts that have too little evidence. An optimizer without a
+        shape reader reports a neutral shape (:func:`read_shape_absent`),
+        so a switching loop can call it for every sender.
     """
 
     read_point: Callable | None = eqx.field(static=True)
@@ -513,6 +514,9 @@ class SwitchPorts(eqx.Module):
     restart: Callable = eqx.field(static=True)
     restart_keeps: tuple[str, ...] = eqx.field(static=True, default=())
     neutralize: Callable | None = eqx.field(static=True, default=None)
+    read_bundle_shape: Callable = eqx.field(
+        static=True, default=read_shape_absent
+    )
 
 
 def build_switch_ports(
@@ -545,7 +549,10 @@ def build_switch_ports(
     point = spec.point if spec.point is not None else _DEFAULT_POINT[family]
 
     read_shape, rates, neutralize = None, None, None
-    if spec.shape != "none":
+    read_bundle_shape = read_shape_absent
+    if spec.shape == "pairs":
+        read_shape, read_bundle_shape = _read_pairs, _read_pairs_or_absent
+    elif spec.shape != "none":
         if es_params is None:
             raise ValueError(
                 f"{name!r} has a shape reader ({spec.shape!r}) but no "
@@ -558,6 +565,7 @@ def build_switch_ports(
         )
         read_shape = SHAPE_READERS[spec.shape]
         neutralize = _make_neutralize(spec.shape, _SHAPE_FIELDS[spec.shape])
+        read_bundle_shape = _make_evident_reader(read_shape, rates)
 
     return SwitchPorts(
         read_point=POINT_READERS[point],
@@ -566,4 +574,5 @@ def build_switch_ports(
         restart=_make_restart(spec.restart_keeps),
         restart_keeps=spec.restart_keeps,
         neutralize=neutralize,
+        read_bundle_shape=read_bundle_shape,
     )

@@ -72,6 +72,7 @@ from l2co_optimizers._src.core.sampler import (
     relative_normal_sampling,
     xavier_sampling,
 )
+from l2co_optimizers._src.core.shape import Shape
 from l2co_optimizers._src.core.state_transfer import (
     CONF_ABSENT,
     CONF_ESTIMATED,
@@ -92,9 +93,9 @@ from l2co_optimizers._src.core.state_transfer import (
     warm_inverse_curvature,
 )
 from l2co_optimizers._src.core.switch_ports import (
-    Shape,
     SwitchPorts,
     build_switch_ports,
+    read_shape_absent,
 )
 from l2co_optimizers._src.core.typing import (
     AskFunction,
@@ -239,6 +240,7 @@ __all__ = [
     "random_sampling",
     "read_cmaes",
     "read_inverse_hessian",
+    "read_shape_absent",
     "read_warm_start_absent",
     "relative_normal_sampling",
     "rbf_trust_region_mapping",

@@ -79,7 +79,8 @@ def test_all_symbols_are_importable():
         ("step_fevals", "l2co_optimizers._src.optax_implementations"),
         # What every switchable optimizer declares to a switching loop
         # (ADR 0012)
-        ("Shape", "l2co_optimizers._src.core.switch_ports"),
+        ("Shape", "l2co_optimizers._src.core.shape"),
+        ("read_shape_absent", "l2co_optimizers._src.core.switch_ports"),
         ("SwitchPorts", "l2co_optimizers._src.core.switch_ports"),
         ("build_switch_ports", "l2co_optimizers._src.core.switch_ports"),
         # The family held only by plain-run entries (ADR 0002)

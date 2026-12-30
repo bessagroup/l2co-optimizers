@@ -58,11 +58,13 @@ from jax.tree_util import Partial
 from jaxtyping import Array, Bool, Float, PyTree
 
 # Local
+from l2co_optimizers._src.core.secant_pairs import (
+    warm_secant_pairs,
+    with_newest_pair,
+)
 from l2co_optimizers._src.core.state_transfer import (
     TransferBundle,
-    _flat,
     warm_inverse_curvature,
-    warm_pair_present,
     warm_sigma_present,
 )
 from l2co_optimizers._src.core.typing import LossFunction, StopFunction
@@ -314,10 +316,11 @@ def warm_seed(st: PyTree, bundle: TransferBundle) -> PyTree:
 
     On a jump, ``B`` becomes ``I / h0``
     (:func:`~l2co_optimizers._src.core.state_transfer.warm_inverse_curvature`),
-    then one BFGS update with the secant pair when it is usable, and
-    ``first`` clears so that scipy's ``init_scale="auto"`` does not
-    rescale it on the next update. With a usable sigma the trust radius
-    becomes ``sigma * sqrt(n)``: the first step has RMS length sigma at
+    then one BFGS update with each step pair of the bundle, oldest first
+    (:func:`~l2co_optimizers._src.core.secant_pairs.warm_secant_pairs`,
+    ADR 0017), and ``first`` clears so that scipy's ``init_scale="auto"``
+    does not rescale it on the next update. With a usable sigma the trust
+    radius becomes ``sigma * sqrt(n)``: the first step has RMS length sigma at
     most. A state of the whole-run scipy variant (a box, or an exact
     Hessian on a ``pass_rng`` loss) is returned unchanged (ADR 0016).
 
@@ -337,20 +340,27 @@ def warm_seed(st: PyTree, bundle: TransferBundle) -> PyTree:
         return st
     jumping = jnp.asarray(bundle.moves_iterate)
     n = st.B.shape[0]
-    h0, h_ok = warm_inverse_curvature(bundle)
-    B = jnp.eye(n, dtype=st.B.dtype) / h0
-    pair_ok = warm_pair_present(bundle)
-    s = jnp.where(pair_ok, _flat(bundle.last_step), 1.0).astype(st.B.dtype)
-    y = jnp.where(pair_ok, _flat(bundle.last_grad_change), 1.0).astype(
-        st.B.dtype
+    h0, h_ok = warm_inverse_curvature(with_newest_pair(bundle))
+    limit = max(bundle.archive_f.shape[0], 1)
+    pairs = warm_secant_pairs(bundle, limit)
+
+    def update(B, pair):
+        use, s, y = pair
+        s = jnp.where(use, s, 1.0)
+        y = jnp.where(use, y, 1.0)
+        Bs = B @ s
+        new = (
+            B
+            + jnp.outer(y, y) / jnp.dot(s, y)
+            - jnp.outer(Bs, Bs) / jnp.dot(s, Bs)
+        )
+        return jnp.where(use & jnp.all(jnp.isfinite(new)), new, B), None
+
+    B, _ = lax.scan(
+        update,
+        jnp.eye(n) / h0,
+        (jnp.arange(limit) < pairs.count, pairs.s, pairs.y),
     )
-    Bs = B @ s
-    updated = (
-        B
-        + jnp.outer(y, y) / jnp.dot(s, y)
-        - jnp.outer(Bs, Bs) / (jnp.dot(s, Bs))
-    )
-    B = jnp.where(pair_ok & jnp.all(jnp.isfinite(updated)), updated, B)
     apply = jumping & h_ok & jnp.all(jnp.isfinite(B))
     sigma_ok = jumping & warm_sigma_present(bundle)
     radius = jnp.sqrt(jnp.asarray(n, dtype=st.radius.dtype)) * bundle.sigma
