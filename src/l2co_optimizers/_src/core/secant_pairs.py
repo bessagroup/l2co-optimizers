@@ -128,9 +128,12 @@ def usable_pairs(
 def warm_secant_pairs(bundle: TransferBundle, limit: int) -> SecantPairs:
     """The pairs a ``warm`` bundle holds, oldest first (ADR 0017).
 
-    The archive rows that have a gradient are ordered from the worst loss
-    to the best. The differences of neighbors are pairs: for a descent
-    method that order is close to the order in time. The bundle's own
+    The archive rows that have a gradient are ordered by the time of their
+    evaluation (``archive_order``), and the differences of neighbors are
+    pairs. If one of these rows has no time, the order is from the worst
+    loss to the best, which for a descent method is close to it. The
+    archive holds the best rows and not the last ones, so a pair can still
+    span an evaluation that is missing. The bundle's own
     secant pair comes last, as the newest. An archive pair equal to it
     drops out, and so does every pair that :func:`usable_pairs` rejects.
     If more than ``limit`` pairs remain, the newest ones stay.
@@ -157,9 +160,9 @@ def warm_secant_pairs(bundle: TransferBundle, limit: int) -> SecantPairs:
     points = flat_rows(bundle.archive_x, k)
     grads = flat_rows(bundle.archive_g, k)
     has_grad = has_row & _rows_finite(bundle.archive_g)
-    order = jnp.argsort(
-        jnp.where(has_grad, -bundle.archive_f, jnp.inf), stable=True
-    )
+    timed = jnp.all(jnp.isfinite(bundle.archive_order) | ~has_grad)
+    rank = jnp.where(timed, bundle.archive_order, -bundle.archive_f)
+    order = jnp.argsort(jnp.where(has_grad, rank, jnp.inf), stable=True)
     points, grads = points[order], grads[order]
     s = jnp.diff(points, axis=0)
     y = jnp.diff(grads, axis=0)
@@ -167,8 +170,8 @@ def warm_secant_pairs(bundle: TransferBundle, limit: int) -> SecantPairs:
     keep = neighbors & usable_pairs(s, y, x)
 
     last_s, last_y = _flat(bundle.last_step), _flat(bundle.last_grad_change)
-    # The last step went from the second best row to the best one, or the
-    # other way round when it failed; both signs are the same pair.
+    # The last step is there too when both of its ends are archive rows. In
+    # the order by loss its sign is the other one when the step failed.
     repeated = jnp.all((s == last_s) & (y == last_y), axis=1) | jnp.all(
         (s == -last_s) & (y == -last_y), axis=1
     )

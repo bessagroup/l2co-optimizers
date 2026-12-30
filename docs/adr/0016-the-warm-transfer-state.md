@@ -56,10 +56,12 @@ absence. A writer then reads only usable values or absence.
 | `g_best` | mixed NaN and finite, any infinity | absent |
 | archive row | non-finite `x` entry, non-finite `f` | the row is empty |
 | archive gradient row | mixed or infinite | that row has no gradient. `x` and `f` stay |
+| `mean` | any NaN or infinity | absent: the receiver starts at `x` |
 | `s`, `y` | non-finite, `s = 0`, `s'y <= 0` | the pair is absent |
 
-A usable sigma is clamped to `[s0 / 100, 100 * s0]` (`clamp_warm_sigma`,
-`WARM_SIGMA_RANGE`). `s0` is the receiver's init scale: what its own
+A usable sigma is clamped to `[1e-6 * s0, 100 * s0]` (`clamp_warm_sigma`,
+`WARM_SIGMA_LOWER`, `WARM_SIGMA_UPPER`; see the update on the lower limit
+below). `s0` is the receiver's init scale: what its own
 scale reader reports on a fresh state. If the reader reports nothing
 there, `s0` is the run's initial sampler scale
 (`warm_init_scale(read_fn, init_state, sampler_scale)`). The floor
@@ -147,6 +149,78 @@ These parts did not need a change:
 
 If `x` is the lowest loss handed over, the first three changes give the
 same values as before.
+
+## Update 2026-12-30: a distribution optimizer starts at the mean
+
+An evolution strategy samples around a mean. The last point that it hands
+over is the best sample of its last generation, and a sample is not the
+center. In the round trip of vault card #366, the new center was 0.5 to
+0.8 widths from the old one for most of these optimizers. For ARS,
+OpenAI-ES, Persistent ES and Noise-Reuse ES it was further from the old
+center than a fresh start.
+
+`TransferBundle.mean` existed already (ADR 0015) and was empty under
+`warm`. The switching loop now fills it from the outgoing optimizer's
+`warm_start_read_fn`. The rule:
+
+- If the bundle has a mean and the receiver samples around a mean, the
+  receiver starts at that mean.
+- For all other pairs, the receiver starts at `x`, as before. A gradient
+  optimizer needs a point with a loss and a gradient.
+
+`x` and `f` stay the last point and its measured loss. No path evaluates
+the mean. `build_warm_write_fn` wraps the writer of each optimizer whose
+`full` writer is the distribution writer, and changes only the field
+`mean`. So a point that the receiver stores with a loss stays `x` with
+`f`:
+
+- Gradientless descent and hill climbing move their mean to the best point
+  that they recorded, after each generation. They sample one generation
+  around the sender's mean. If no sample beats `f`, they go on from `x`.
+- Simulated annealing compares its next sample with `f`, although it
+  starts at the mean, because the loss there is not known.
+- Both iAMaLGaM variants count an improvement against `f`.
+
+In the round trip, the mean of all 23 distribution optimizers now comes
+back exactly, at each of the 2320 snapshots that count.
+
+Risk: nothing measured the loss at the mean. On a function with many local
+minima it can lie in a worse place than the samples.
+
+## Update 2026-12-30: the lower limit on sigma is `1e-6 * s0`
+
+The lower limit was `s0 / 100`. A search that converges has a small width
+for a good reason, and this limit made it wide again. The round trip of
+vault card #366 writes an optimizer's state to the bundle and reads it
+into a fresh copy of the same optimizer. At `d = 10` the limit was active
+in 35 % of the snapshots of CR-FM-NES, 69 % of MR15-GA, 47 % of Rprop and
+77 % of L-BFGS. There the new width was 4 to 277 times the old one.
+Without the limit it was 1.0 to 1.4 times the old one.
+
+The limit still exists, because a converged L-BFGS can report a sigma
+such as `1e-32`, and the receiver then does not move. `1e-6 * s0` is
+above the rounding error of a `float64` point. In `float32` a step of
+that size is close to the rounding error of a point of size 1.
+
+`WARM_SIGMA_RANGE` set both limits. `WARM_SIGMA_LOWER` and
+`WARM_SIGMA_UPPER` replace it. Each is a factor of `s0`. No sibling
+package used the old name.
+
+With the new limit, the width of CR-FM-NES comes back within 1.1 % at
+every snapshot, at `d = 10` and at `d = 40`. At `d = 10`, the median ratio
+of the new to the old width goes from 5.1 to 1.03 for MR15-GA. The median
+ratio of the next step length goes from 2.5 to 1.02 for Rprop. For L-BFGS
+the median stays at 2.7, because its step pairs set its next step, not
+sigma.
+
+The writers that divide by sigma stay finite at the new limit, in
+`float32` too (`test_the_smallest_sigma_stays_finite`).
+
+Risk: a sender that stalled in a bad region now hands over a very narrow
+search, and the receiver can fail to leave that region. The clearest case
+is L-BFGS to CR-FM-NES or MR15-GA. A round trip cannot show this, because
+its sender and receiver are the same optimizer. If it occurs, a limit that
+depends on the sender is the alternative: keep `s0 / 100` after L-BFGS.
 
 ## Consequences
 

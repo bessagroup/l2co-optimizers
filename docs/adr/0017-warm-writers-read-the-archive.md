@@ -15,6 +15,8 @@ does next. The bundle gets no new field for this.
 > Earlier `warm` results do not reproduce. The new writers replace the
 > old ones, without a flag. `full` and `cold` stay byte-identical.
 
+> Update 2026-12-30: the pairs follow the order in time. See below.
+
 ## Decision
 
 ### Step pairs come from the archive
@@ -24,8 +26,9 @@ measures curvature. `warm_secant_pairs(bundle, limit)`
 (`_src/core/secant_pairs.py`) builds pairs like this:
 
 1. Take the archive rows that have a gradient.
-2. Order them from the worst loss to the best. For a method that goes
-   downhill, this is close to the order in time.
+2. Order them by the time of their evaluation (`archive_order`). If one
+   of them has no time, order them from the worst loss to the best. For a
+   method that goes downhill, this is close to the order in time.
 3. Take the difference of each pair of neighbors.
 4. Keep a pair if it is finite, if `s'y > 1e-8 |s| |y|`, and if the step
    is longer than `1e-8 max(|x|, 1)`. A shorter step measures rounding.
@@ -90,6 +93,39 @@ wrong value into each and gets the same proposals.
 | `S`, `Y`, `theta` of `lbfgsb` and `buffer` of `slsqp` (4) | scipy's routine starts with a "start" call that clears its workspace. |
 | the population and losses of `simplega`, `diffusionevolution` (6) | The switch gives them a population to evaluate before they propose. They replace the stored one with it. |
 
+## Update 2026-12-30: the order in time
+
+The first version ordered the rows by loss, because the bundle did not
+hold the time. `TransferBundle.archive_order` now holds it: one number per
+row, where a larger number is later. l2co fills it from the ring buffer of
+its `WarmRecord`. A point that the run evaluated twice has the time of its
+last evaluation. The rows stay sorted by loss, because the population
+writers use that order. An empty or rejected row has no time.
+
+The archive holds the `K` best rows, not the last `K`. If the run
+evaluated a bad point between two rows, that point is missing, and the
+pair over the gap is not a step of the run. It is still a step pair: it
+measures the curvature between two points of the region.
+
+The gain is small. The round trip of vault card #366 measures how much of
+the memory of L-BFGS is lost: 0 is all of it back, 1 is no better than a
+fresh start. The archive holds 10 rows at `d = 10` and 16 at `d = 40`.
+
+| | Order by loss | Order in time | Last `K` rows instead of the best |
+|---|---|---|---|
+| `d = 10`, steps and gradient changes | 0.71 | 0.71 | 0.50 |
+| `d = 40`, steps | 1.01 | 0.80 | 0.51 |
+| `d = 40`, gradient changes | 0.91 | 0.80 | 0.51 |
+
+The curvature estimates of `bfgs`, `dfp` and `trustconstr` do not change
+in the median, with an archive of 10 rows. For `ipopt` the loss of the
+gradient changes goes from 15.5 to 14.4.
+
+The last column is a measurement only. That choice of rows gives a
+population receiver other points: the memory of L-BFGS gains, but the
+parents of MR15-GA are lost (0.30 to 1.00 at `d = 10`), because its rows
+have no gradient. It needs a decision first.
+
 ## Consequences
 
 - The archive needs at least two rows with a gradient. Its number of
@@ -102,8 +138,6 @@ wrong value into each and gets the same proposals.
 
 ## Rejected
 
-- Sorting the archive by time. The bundle does not hold the order, and a
-  slot for it is out of scope.
 - Curvature from losses only, for the rows of a population optimizer. It
   needs a model fit, not a difference.
 - Letting sigma make the first quasi-Newton step longer than one whole

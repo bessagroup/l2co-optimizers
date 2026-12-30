@@ -94,6 +94,8 @@ def _bundle(k: int = K, **overrides) -> TransferBundle:
         "archive_g": 2.0 * (archive_x - 0.5),
         "last_step": jnp.full(DIM, 0.1),
         "last_grad_change": jnp.full(DIM, 0.2),
+        # Not the order of the losses, so the order by time counts.
+        "archive_order": jnp.arange(k, dtype=float),
     }
     fields.update(overrides)
     return TransferBundle(**fields)
@@ -131,6 +133,14 @@ REJECTED = {
         {"g_best": _mixed(jnp.inf)},
         {"g_best": jnp.full(DIM, jnp.nan)},
     ),
+    "mixed_nan_mean": (
+        {"mean": _mixed()},
+        {"mean": jnp.full(DIM, jnp.nan)},
+    ),
+    "inf_mean": (
+        {"mean": _mixed(jnp.inf)},
+        {"mean": jnp.full(DIM, jnp.nan)},
+    ),
     "sigma_0": (
         {"sigma": jnp.asarray(0.0)},
         {"sigma": jnp.asarray(0.0), "conf_sigma": jnp.asarray(CONF_ABSENT)},
@@ -145,7 +155,7 @@ REJECTED = {
     ),
     "sigma_tiny": (
         {"sigma": jnp.asarray(1e-32)},
-        {"sigma": jnp.asarray(S0 / 100.0)},
+        {"sigma": jnp.asarray(S0 * 1e-6)},
     ),
     "sigma_huge": (
         {"sigma": jnp.asarray(1e10)},
@@ -353,7 +363,8 @@ class TestSanitize:
         ("sigma", "expected"),
         [
             (0.2, 0.2),
-            (1e-32, S0 / 100),
+            (1e-32, S0 * 1e-6),
+            (S0 * 1e-4, S0 * 1e-4),
             (1e10, S0 * 100),
             (0.0, 0.0),
             (-1.0, 0.0),
@@ -458,6 +469,45 @@ class TestIncumbentWriters:
             still = _bundle(moves_iterate=jnp.asarray(False))
             got = write(still, state, jr.key(5), S0)
             assert float(getattr(got, field)) == -1.0
+
+
+MEAN = jnp.full(DIM, 0.45)
+
+
+class TestMean:
+    """A distribution optimizer starts at the sender's mean (ADR 0016)."""
+
+    @pytest.mark.parametrize("name", SWITCHABLE)
+    def test_only_a_receiver_with_a_mean_starts_there(self, problem, name):
+        """Everything else in the state is as without a mean."""
+        for path, write, state in _states(problem, name):
+            without = write(_bundle(), state, jr.key(5), S0)
+            got = write(_bundle(mean=MEAN), state, jr.key(5), S0)
+            # Random search holds an array, and an array has a method `mean`.
+            if hasattr(state, "mean") and not callable(state.mean):
+                np.testing.assert_allclose(without.mean, _bundle().x)
+                np.testing.assert_allclose(got.mean, MEAN)
+                got = got.replace(mean=without.mean)
+            _assert_equal(got, without, f"{name} {path}")
+
+    @pytest.mark.parametrize("name", ["cmaes", "openes", "hillclimbing"])
+    def test_no_mean_without_a_move(self, problem, name):
+        for path, write, state in _states(problem, name):
+            bundle = _bundle(mean=MEAN, moves_iterate=jnp.asarray(False))
+            got = write(bundle, state, jr.key(5), S0)
+            _assert_equal(got.mean, state.mean, path)
+
+    @pytest.mark.parametrize("name", ["simulatedannealing", "hillclimbing"])
+    def test_a_stored_loss_stays_with_its_point(self, problem, name):
+        """Nothing measured the loss at the mean, so none is claimed."""
+        for _path, write, state in _states(problem, name):
+            bundle = _bundle(mean=MEAN)
+            got = write(bundle, state, jr.key(5), S0)
+            if name == "simulatedannealing":
+                np.testing.assert_allclose(got.fitness, bundle.f)
+            else:
+                np.testing.assert_allclose(got.best_solution_shaped, bundle.x)
+                np.testing.assert_allclose(got.best_fitness_shaped, bundle.f)
 
 
 class TestInverseCurvature:
@@ -572,6 +622,57 @@ class TestContract:
             (params, state, jr.key(2)), sample
         )
         assert bool(jnp.all(jnp.isfinite(params))), name
+
+    @pytest.mark.parametrize("x64", [False, True])
+    @pytest.mark.parametrize("name", SWITCHABLE)
+    def test_the_smallest_sigma_stays_finite(self, name, x64):
+        """A collapsed sender with a steep gradient, in both precisions.
+
+        The writers divide by sigma, or square it: the Adam seed, ``h0``,
+        the first line-search length, a covariance.
+        """
+        with jax.enable_x64(x64):
+            toy = sphere_problem(DIM)
+            steep = 1e6
+            nan = jnp.full(DIM, jnp.nan)
+            base = _bundle(
+                sigma=jnp.asarray(1e-32),
+                f=steep * _bundle().f,
+                g_best=steep * _bundle().g_best,
+                archive_f=steep * _bundle().archive_f,
+                archive_g=steep * _bundle().archive_g,
+                last_grad_change=steep * _bundle().last_grad_change,
+            )
+            no_pair = _bundle(
+                sigma=jnp.asarray(1e-32),
+                f=base.f,
+                g_best=base.g_best,
+                archive_f=base.archive_f,
+                archive_g=jnp.full((K, DIM), jnp.nan),
+                last_step=nan,
+                last_grad_change=nan,
+            )
+            # Without archive losses, ``h0`` is sigma over the gradient.
+            no_archive = _bundle(
+                k=0,
+                sigma=jnp.asarray(1e-32),
+                f=base.f,
+                g_best=base.g_best,
+                last_step=nan,
+                last_grad_change=nan,
+            )
+            for bundle in (base, no_pair, no_archive):
+                for path, write, before in _states(toy, name):
+                    after = write(bundle, before, jr.key(1), S0)
+                    _assert_finite_where_it_was(before, after, path)
+                    if path == "parts":
+                        continue
+                    popsize = _built(toy, name)[0].popsize
+                    params = jnp.broadcast_to(bundle.x, (popsize, DIM))
+                    (params, _, _), _ = _built(toy, name)[0].step_fn(
+                        (params, after, jr.key(2)), {}
+                    )
+                    assert bool(jnp.all(jnp.isfinite(params))), path
 
 
 #                                                   Class-specific writers

@@ -122,7 +122,8 @@ __all__ = [
     "TransferBundle",
     "TransferSpec",
     "build_transfer_fns",
-    "WARM_SIGMA_RANGE",
+    "WARM_SIGMA_LOWER",
+    "WARM_SIGMA_UPPER",
     "build_warm_start_reader",
     "clamp_warm_sigma",
     "read_warm_start_absent",
@@ -133,6 +134,7 @@ __all__ = [
     "warm_init_scale",
     "warm_inverse_curvature",
     "warm_location_valid",
+    "warm_mean_present",
     "warm_pair_present",
     "warm_sigma_present",
 ]
@@ -261,7 +263,9 @@ class TransferBundle(eqx.Module):
         ``x``. NaN when the outgoing optimizer has no mean, which is the
         default: l2co's ``warm_start_point`` reads a non-finite mean as
         "no mean" and falls back to ``x``. Filled by a warm-start reader
-        (:func:`build_warm_start_reader`, ADR 0015).
+        (:func:`build_warm_start_reader`, ADR 0015). Under ``warm`` a
+        distribution optimizer starts at it, next to the measured ``x``
+        and ``f`` (ADR 0016). Nothing measured a loss there.
     diag_scale : PyTree
         The square root of the outgoing diagonal covariance, normalized
         to RMS 1, with the structure of ``x``. All ones when the
@@ -297,6 +301,13 @@ class TransferBundle(eqx.Module):
         (ADR 0012). Neutral when absent, which is the default: all ones,
         with no part present. Only the ``warm`` writers read it (ADR
         0018).
+    archive_order : Float[Array, " K"]
+        When the run evaluated each row of ``archive_x``: a larger value
+        is later, and only the order counts. NaN for an empty row, or
+        when the order is not known, which is the default. The rows
+        themselves stay sorted by loss. Only
+        :func:`~l2co_optimizers._src.core.secant_pairs.warm_secant_pairs`
+        reads it (ADR 0017).
     """
 
     x: PyTree
@@ -315,16 +326,18 @@ class TransferBundle(eqx.Module):
     last_step: PyTree = None
     last_grad_change: PyTree = None
     shape: Shape = None
+    archive_order: Float[Array, " K"] = None
 
     def __post_init__(self) -> None:
         """Fill every omitted optional field with its "absent" value.
 
         ``mean`` is NaN and ``diag_scale`` ones (ADR 0015). ``g_best``,
         ``last_step`` and ``last_grad_change`` are NaN, and the archive
-        has no rows (ADR 0016). ``shape`` is neutral (ADR 0018). A
-        caller that knows nothing about these fields builds a bundle as
-        before and gets them in the structure of ``x``, so every branch
-        of a ``lax.switch`` agrees on layout.
+        has no rows (ADR 0016). ``archive_order`` is NaN (ADR 0017).
+        ``shape`` is neutral (ADR 0018). A caller that knows nothing
+        about these fields builds a bundle as before and gets them in the
+        structure of ``x``, so every branch of a ``lax.switch`` agrees on
+        layout.
         """
         if self.mean is None or self.diag_scale is None:
             absent_mean, absent_diag = read_warm_start_absent(None, self.x)
@@ -344,6 +357,9 @@ class TransferBundle(eqx.Module):
             self.archive_g = jax.tree.map(
                 lambda leaf: jnp.full_like(leaf, jnp.nan), self.archive_x
             )
+        if self.archive_order is None:
+            rows = _archive_rows(self.archive_x)
+            self.archive_order = jnp.full((rows,), jnp.nan, dtype=float)
         if self.shape is None:
             self.shape = Shape.neutral(_num_dims(self.x), jnp.asarray(1.0))
 
@@ -1664,14 +1680,18 @@ def build_warm_start_reader(
 #                                                     The warm transfer state
 # =============================================================================
 
-WARM_SIGMA_RANGE = 100.0
-"""How far a ``warm`` sigma may lie from the receiver's init scale ``s0``.
+WARM_SIGMA_LOWER = 1e-6
+"""The smallest ``warm`` sigma, relative to the receiver's init scale ``s0``.
 
-A usable sigma is clamped to ``[s0 / WARM_SIGMA_RANGE, s0 *
-WARM_SIGMA_RANGE]`` (ADR 0016). The floor stops a collapsed sigma, such
-as ``1e-32`` from a converged L-BFGS, from stalling the receiver; the
-ceiling stops a diverged sender's sigma.
+A usable sigma is clamped to ``[WARM_SIGMA_LOWER * s0, WARM_SIGMA_UPPER *
+s0]`` (ADR 0016). The floor stops a collapsed sigma, such as ``1e-32``
+from a converged L-BFGS, from stalling the receiver. It is low, because a
+search that converges has a small sigma for a good reason: a floor of
+``0.01 * s0`` changed the width of up to two in three snapshots.
 """
+
+WARM_SIGMA_UPPER = 100.0
+"""The largest ``warm`` sigma, relative to ``s0``: a diverged sender's."""
 
 
 def _tree_vdot(a: PyTree, b: PyTree) -> Array:
@@ -1784,6 +1804,22 @@ def warm_gradient_present(bundle: TransferBundle) -> Array:
     return _all_finite(bundle.g_best)
 
 
+def warm_mean_present(bundle: TransferBundle) -> Array:
+    """Whether ``bundle.mean`` is a usable mean: every entry finite.
+
+    Parameters
+    ----------
+    bundle : TransferBundle
+        The bundle.
+
+    Returns
+    -------
+    Array
+        Scalar boolean.
+    """
+    return _all_finite(bundle.mean)
+
+
 def warm_pair_present(bundle: TransferBundle) -> Array:
     """Whether the secant pair is usable: finite, ``s != 0`` and ``s'y > 0``.
 
@@ -1841,7 +1877,9 @@ def warm_sigma_present(bundle: TransferBundle) -> Array:
 
 
 def clamp_warm_sigma(sigma: Array, s0: Array) -> tuple[Array, Array]:
-    """Clamp a ``warm`` sigma into ``[s0 / 100, 100 * s0]``.
+    """Clamp a ``warm`` sigma into ``[1e-6 * s0, 100 * s0]``.
+
+    The limits are :data:`WARM_SIGMA_LOWER` and :data:`WARM_SIGMA_UPPER`.
 
     Parameters
     ----------
@@ -1861,7 +1899,7 @@ def clamp_warm_sigma(sigma: Array, s0: Array) -> tuple[Array, Array]:
     s0 = jnp.asarray(s0, dtype=float)
     usable = jnp.isfinite(sigma) & (sigma > 0.0)
     s0_ok = jnp.isfinite(s0) & (s0 > 0.0)
-    clamped = jnp.clip(sigma, s0 / WARM_SIGMA_RANGE, s0 * WARM_SIGMA_RANGE)
+    clamped = jnp.clip(sigma, s0 * WARM_SIGMA_LOWER, s0 * WARM_SIGMA_UPPER)
     clamped = jnp.where(s0_ok, clamped, sigma)
     return jnp.where(usable, clamped, 0.0), usable
 
@@ -1881,10 +1919,11 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
       (:func:`clamp_warm_sigma`) and gets :data:`CONF_EXACT`: the
       sender's ``conf_sigma`` is ignored under ``warm``.
     * ``g_best`` with any non-finite entry: all NaN.
+    * ``mean`` with any non-finite entry: all NaN.
     * an archive row with a non-finite ``x`` entry or a non-finite
-      ``f``: all NaN, ``x``, ``f`` and ``g`` alike. A valid row whose
-      gradient is not all finite keeps ``x`` and ``f`` and gets a NaN
-      gradient.
+      ``f``: all NaN, ``x``, ``f``, ``g`` and its place in time alike. A
+      valid row whose gradient is not all finite keeps the rest and gets
+      a NaN gradient. A non-finite ``archive_order`` becomes NaN.
     * the secant pair, unless finite with ``s != 0`` and ``s'y > 0``:
       all NaN.
     * a part of the shape that is not finite, or not positive:
@@ -1908,10 +1947,14 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
 
     g_ok = warm_gradient_present(bundle)
     g_best = _tree_where(g_ok, bundle.g_best, _nan_like(bundle.g_best))
+    mean_ok = warm_mean_present(bundle)
+    mean = _tree_where(mean_ok, bundle.mean, _nan_like(bundle.mean))
 
     rows_ok = warm_archive_rows(bundle)
     archive_x = _where_rows(rows_ok, bundle.archive_x)
     archive_f = jnp.where(rows_ok, bundle.archive_f, jnp.nan)
+    order = jnp.asarray(bundle.archive_order, dtype=float)
+    archive_order = jnp.where(rows_ok & jnp.isfinite(order), order, jnp.nan)
     g_rows_ok = rows_ok & _rows_finite(bundle.archive_g)
     archive_g = _where_rows(g_rows_ok, bundle.archive_g)
 
@@ -1929,7 +1972,7 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
         sigma=sigma,
         conf_sigma=conf,
         moves_iterate=moves,
-        mean=bundle.mean,
+        mean=mean,
         diag_scale=bundle.diag_scale,
         g_best=g_best,
         archive_x=archive_x,
@@ -1938,6 +1981,7 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
         last_step=last_step,
         last_grad_change=last_grad_change,
         shape=sanitize_shape(bundle.shape),
+        archive_order=archive_order,
     )
 
 

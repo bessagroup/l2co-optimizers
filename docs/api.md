@@ -140,7 +140,7 @@ The optimizer half of l2co ADR 0030's warm-start variants ([ADR 0015](https://gi
 
 ### The `warm` transfer state
 
-The optimizer half of the `warm` transfer state ([ADR 0016](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0016-the-warm-transfer-state.md)). Its `x` is the last point of the outgoing optimizer, with its loss and gradient. The bundle also carries an archive of evaluated points and the last secant pair. Every switchable optimizer has a `warm_write_fn` on both construction paths. It sanitizes the bundle, clamps sigma around the receiver's init scale, and then writes. `full` is unchanged. The quasi-Newton receivers build step pairs from the archive's gradients, and the mutation GAs take its rows as parents ([ADR 0017](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0017-warm-writers-read-the-archive.md)). The bundle also carries a `Shape`: which directions of the sender's search are wide and which are narrow. The evolution strategies with a covariance or a width per coordinate, `bfgs`, `dfp` and `rprop` take it, at an unchanged width ([ADR 0018](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0018-the-warm-transfer-state-carries-a-shape.md)). `read_shape_absent` is the reader of an optimizer that learns none.
+The optimizer half of the `warm` transfer state ([ADR 0016](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0016-the-warm-transfer-state.md)). Its `x` is the last point of the outgoing optimizer, with its loss and gradient. A distribution optimizer that takes over from another one starts at the mean of the sender instead. The bundle also carries an archive of evaluated points and the last secant pair. Every switchable optimizer has a `warm_write_fn` on both construction paths. It sanitizes the bundle, clamps sigma around the receiver's init scale, and then writes. `full` is unchanged. The quasi-Newton receivers build step pairs from the archive's gradients, and the mutation GAs take its rows as parents ([ADR 0017](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0017-warm-writers-read-the-archive.md)). The bundle also carries a `Shape`: which directions of the sender's search are wide and which are narrow. The evolution strategies with a covariance or a width per coordinate, `bfgs`, `dfp` and `rprop` take it, at an unchanged width ([ADR 0018](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0018-the-warm-transfer-state-carries-a-shape.md)). `read_shape_absent` is the reader of an optimizer that learns none.
 
 ::: l2co_optimizers.build_warm_write_fn
 
@@ -156,4 +156,6 @@ The optimizer half of the `warm` transfer state ([ADR 0016](https://github.com/b
 
 ::: l2co_optimizers.warm_population
 
-::: l2co_optimizers.WARM_SIGMA_RANGE
+::: l2co_optimizers.WARM_SIGMA_LOWER
+
+::: l2co_optimizers.WARM_SIGMA_UPPER
