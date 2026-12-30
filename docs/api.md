@@ -140,7 +140,7 @@ The optimizer half of l2co ADR 0030's warm-start variants ([ADR 0015](https://gi
 
 ### The `warm` transfer state
 
-The optimizer half of the `warm` transfer state ([ADR 0016](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0016-the-warm-transfer-state.md)). The bundle also carries the gradient at the best point, an archive of evaluated points and the last secant pair. Every switchable optimizer has a `warm_write_fn` on both construction paths. It sanitizes the bundle, clamps sigma around the receiver's init scale, and then writes. `full` is unchanged.
+The optimizer half of the `warm` transfer state ([ADR 0016](https://github.com/bessagroup/l2co-optimizers/blob/develop/docs/adr/0016-the-warm-transfer-state.md)). Its `x` is the last point of the outgoing optimizer, with its loss and gradient. The bundle also carries an archive of evaluated points and the last secant pair. Every switchable optimizer has a `warm_write_fn` on both construction paths. It sanitizes the bundle, clamps sigma around the receiver's init scale, and then writes. `full` is unchanged.
 
 ::: l2co_optimizers.build_warm_write_fn
 

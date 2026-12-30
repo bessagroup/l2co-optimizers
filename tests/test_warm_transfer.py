@@ -1,7 +1,7 @@
 """The ``warm`` transfer state (ADR 0016).
 
 A ``warm`` switch hands the incoming optimizer more than a point and a
-scale: the gradient at the best point, an archive of evaluated points
+scale: the gradient at the point handed over, an archive of evaluated points
 and the last secant pair. These tests pin:
 
 * the **bundle**: the new slots default to absence, in the structure of
@@ -396,6 +396,59 @@ class TestInitScale:
         assert float(warm_init_scale(read, None, 0.1)) == pytest.approx(0.1)
         assert float(warm_init_scale(None, None, 0.1)) == pytest.approx(0.1)
 
+    @pytest.mark.parametrize("name", ["turbo", "rbftrustregion"])
+    def test_a_full_trust_region_model_holds_x(self, problem, name):
+        for _path, write, state in _states(problem, name):
+            capacity = state.archive.shape[0]
+            bundle = _bundle(k=capacity + 3, f=jnp.asarray(100.0))
+            got = write(bundle, state, jr.key(5), S0)
+            held = jnp.all(got.archive == bundle.x, axis=1)
+            assert int(jnp.sum(held)) == 1
+            assert float(got.archive_fitness[jnp.argmax(held)]) == 100.0
+            np.testing.assert_allclose(got.center, bundle.x)
+            assert float(got.center_fitness) == 100.0
+
+
+class TestIncumbentWriters:
+    """A better record from an older place does not pull the search back."""
+
+    @pytest.mark.parametrize("name", ["gradientlessdescent", "hillclimbing"])
+    def test_a_returning_receiver_stays_at_x(self, problem, name):
+        _, parts = _built(problem, name)
+        state = parts.init_fn(jnp.full(DIM, 0.1), jr.key(0))
+        old = jnp.full(DIM, 50.0)
+        state = state.replace(
+            mean=old,
+            best_solution_shaped=old,
+            best_fitness_shaped=jnp.asarray(-1.0),
+        )
+        bundle = _bundle()
+        state = parts.warm_write_fn(bundle, state, jr.key(1), S0)
+        rows, state = parts.ask_fn(bundle.x, state, jr.key(2))
+        losses = jnp.sum((rows - 0.5) ** 2, axis=1)
+        state = parts.tell_fn(state, rows, losses, jr.key(3))
+        assert float(jnp.max(jnp.abs(state.mean - bundle.x))) < 10.0
+
+    @pytest.mark.parametrize(
+        ("name", "field"),
+        [
+            ("gradientlessdescent", "best_fitness_shaped"),
+            ("hillclimbing", "best_fitness_shaped"),
+            ("iamalgamfull", "best_fitness_shaped"),
+            ("iamalgamunivariate", "best_fitness_shaped"),
+            ("simulatedannealing", "fitness"),
+        ],
+    )
+    def test_the_record_moves_on_a_jump_only(self, problem, name, field):
+        for _path, write, state in _states(problem, name):
+            bundle = _bundle()
+            state = state.replace(**{field: jnp.asarray(-1.0)})
+            got = write(bundle, state, jr.key(5), S0)
+            np.testing.assert_allclose(getattr(got, field), bundle.f)
+            still = _bundle(moves_iterate=jnp.asarray(False))
+            got = write(still, state, jr.key(5), S0)
+            assert float(getattr(got, field)) == -1.0
+
 
 class TestInverseCurvature:
     def test_the_pair_comes_first(self):
@@ -406,12 +459,35 @@ class TestInverseCurvature:
 
     def test_then_the_archive_gap(self):
         nan = jnp.full(DIM, jnp.nan)
-        bundle = _bundle(last_step=nan, last_grad_change=nan)
+        # x is the best point here, so the gap is the one above f.
+        bundle = _bundle(
+            last_step=nan, last_grad_change=nan, f=jnp.asarray(0.0)
+        )
         clean = sanitize_warm_bundle(bundle, S0)
         h0, ok = warm_inverse_curvature(clean)
         gaps = clean.archive_f - clean.f
         mean_gap = float(jnp.mean(gaps[gaps > 0]))
         assert bool(ok)
+        np.testing.assert_allclose(
+            float(h0), 0.2**2 * DIM / (2 * mean_gap), rtol=1e-6
+        )
+
+    def test_the_gap_is_measured_from_the_lowest_loss(self):
+        # x is the last point: here all but one archive row beat it.
+        nan = jnp.full(DIM, jnp.nan)
+        archive_f = jnp.arange(1.0, K + 1.0)
+        clean = sanitize_warm_bundle(
+            _bundle(
+                last_step=nan,
+                last_grad_change=nan,
+                f=jnp.asarray(K - 0.5),
+                archive_f=archive_f,
+            ),
+            S0,
+        )
+        h0, ok = warm_inverse_curvature(clean)
+        assert bool(ok)
+        mean_gap = float(jnp.mean(archive_f[1:] - 1.0))
         np.testing.assert_allclose(
             float(h0), 0.2**2 * DIM / (2 * mean_gap), rtol=1e-6
         )
@@ -678,6 +754,30 @@ class TestPopulationWriters:
             rows, fitness, _ = warm_population(bundle, popsize, jr.key(5), S0)
             np.testing.assert_allclose(got.population, rows, rtol=1e-6)
             np.testing.assert_array_equal(got.fitness, fitness)
+
+    def test_x_keeps_a_row_when_enough_archive_rows_are_better(self):
+        # After a stall every archive row beats the last point.
+        bundle = _bundle(f=jnp.asarray(100.0))
+        rows, fitness, seeded = warm_population(bundle, 4, jr.key(0), S0)
+        assert bool(jnp.all(seeded))
+        np.testing.assert_array_equal(rows[-1], bundle.x)
+        best = jnp.sort(bundle.archive_f)[:3]
+        np.testing.assert_array_equal(fitness, jnp.append(best, 100.0))
+
+    @pytest.mark.parametrize("name", ["differentialevolution", "shade", "pso"])
+    def test_the_best_record_takes_the_best_row(self, problem, name):
+        for _path, write, state in _states(problem, name):
+            bundle = _bundle(f=jnp.asarray(100.0))
+            got = write(bundle, state, jr.key(5), S0)
+            row = int(jnp.argmin(bundle.archive_f))
+            np.testing.assert_allclose(got.best_fitness, bundle.archive_f[row])
+            np.testing.assert_allclose(
+                got.best_solution, bundle.archive_x[row]
+            )
+            # A better record of the receiver's own stays.
+            own = state.replace(best_fitness=jnp.asarray(-1.0))
+            got = write(bundle, own, jr.key(5), S0)
+            assert float(got.best_fitness) == -1.0
 
     @pytest.mark.parametrize(
         ("name", "field"),
