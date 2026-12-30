@@ -94,6 +94,8 @@ def _bundle(k: int = K, **overrides) -> TransferBundle:
         "archive_g": 2.0 * (archive_x - 0.5),
         "last_step": jnp.full(DIM, 0.1),
         "last_grad_change": jnp.full(DIM, 0.2),
+        # Not the order of the losses, so the order by time counts.
+        "archive_order": jnp.arange(k, dtype=float),
     }
     fields.update(overrides)
     return TransferBundle(**fields)

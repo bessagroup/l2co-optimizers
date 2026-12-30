@@ -301,6 +301,13 @@ class TransferBundle(eqx.Module):
         (ADR 0012). Neutral when absent, which is the default: all ones,
         with no part present. Only the ``warm`` writers read it (ADR
         0018).
+    archive_order : Float[Array, " K"]
+        When the run evaluated each row of ``archive_x``: a larger value
+        is later, and only the order counts. NaN for an empty row, or
+        when the order is not known, which is the default. The rows
+        themselves stay sorted by loss. Only
+        :func:`~l2co_optimizers._src.core.secant_pairs.warm_secant_pairs`
+        reads it (ADR 0017).
     """
 
     x: PyTree
@@ -319,16 +326,18 @@ class TransferBundle(eqx.Module):
     last_step: PyTree = None
     last_grad_change: PyTree = None
     shape: Shape = None
+    archive_order: Float[Array, " K"] = None
 
     def __post_init__(self) -> None:
         """Fill every omitted optional field with its "absent" value.
 
         ``mean`` is NaN and ``diag_scale`` ones (ADR 0015). ``g_best``,
         ``last_step`` and ``last_grad_change`` are NaN, and the archive
-        has no rows (ADR 0016). ``shape`` is neutral (ADR 0018). A
-        caller that knows nothing about these fields builds a bundle as
-        before and gets them in the structure of ``x``, so every branch
-        of a ``lax.switch`` agrees on layout.
+        has no rows (ADR 0016). ``archive_order`` is NaN (ADR 0017).
+        ``shape`` is neutral (ADR 0018). A caller that knows nothing
+        about these fields builds a bundle as before and gets them in the
+        structure of ``x``, so every branch of a ``lax.switch`` agrees on
+        layout.
         """
         if self.mean is None or self.diag_scale is None:
             absent_mean, absent_diag = read_warm_start_absent(None, self.x)
@@ -348,6 +357,9 @@ class TransferBundle(eqx.Module):
             self.archive_g = jax.tree.map(
                 lambda leaf: jnp.full_like(leaf, jnp.nan), self.archive_x
             )
+        if self.archive_order is None:
+            rows = _archive_rows(self.archive_x)
+            self.archive_order = jnp.full((rows,), jnp.nan, dtype=float)
         if self.shape is None:
             self.shape = Shape.neutral(_num_dims(self.x), jnp.asarray(1.0))
 
@@ -1909,9 +1921,9 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
     * ``g_best`` with any non-finite entry: all NaN.
     * ``mean`` with any non-finite entry: all NaN.
     * an archive row with a non-finite ``x`` entry or a non-finite
-      ``f``: all NaN, ``x``, ``f`` and ``g`` alike. A valid row whose
-      gradient is not all finite keeps ``x`` and ``f`` and gets a NaN
-      gradient.
+      ``f``: all NaN, ``x``, ``f``, ``g`` and its place in time alike. A
+      valid row whose gradient is not all finite keeps the rest and gets
+      a NaN gradient. A non-finite ``archive_order`` becomes NaN.
     * the secant pair, unless finite with ``s != 0`` and ``s'y > 0``:
       all NaN.
     * a part of the shape that is not finite, or not positive:
@@ -1941,6 +1953,8 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
     rows_ok = warm_archive_rows(bundle)
     archive_x = _where_rows(rows_ok, bundle.archive_x)
     archive_f = jnp.where(rows_ok, bundle.archive_f, jnp.nan)
+    order = jnp.asarray(bundle.archive_order, dtype=float)
+    archive_order = jnp.where(rows_ok & jnp.isfinite(order), order, jnp.nan)
     g_rows_ok = rows_ok & _rows_finite(bundle.archive_g)
     archive_g = _where_rows(g_rows_ok, bundle.archive_g)
 
@@ -1967,6 +1981,7 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
         last_step=last_step,
         last_grad_change=last_grad_change,
         shape=sanitize_shape(bundle.shape),
+        archive_order=archive_order,
     )
 
 

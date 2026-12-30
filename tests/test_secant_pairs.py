@@ -80,6 +80,43 @@ def test_pairs_are_neighbors_from_the_worst_loss_to_the_best(points):
     assert not jnp.any(s[5:]) and not jnp.any(y[5:])
 
 
+def test_pairs_are_neighbors_in_time_when_the_archive_has_an_order(points):
+    # ``points`` in the order of their evaluation; the archive holds them
+    # best first, as a run hands them over.
+    by_loss = jnp.argsort(jax.vmap(_loss)(points))
+    assert not np.array_equal(by_loss, jnp.arange(6)[::-1])
+    bundle = _bundle(points[by_loss], archive_order=by_loss.astype(float))
+    s, y, count = warm_secant_pairs(bundle, 8)
+    steps = jnp.diff(points, axis=0)
+    assert int(count) == 5
+    np.testing.assert_allclose(s[:5], steps, rtol=1e-6)
+    np.testing.assert_allclose(y[:5], steps @ A, rtol=1e-4, atol=1e-6)
+    # The rows of the archive keep their order.
+    np.testing.assert_array_equal(bundle.archive_x, points[by_loss])
+
+
+def test_one_row_without_a_time_gives_the_order_by_loss(points):
+    order = jnp.arange(6.0).at[3].set(jnp.inf)
+    bundle = _bundle(points, archive_order=order)
+    assert bool(jnp.isnan(bundle.archive_order[3]))
+    want = warm_secant_pairs(_bundle(points), 8)
+    for a, b in zip(warm_secant_pairs(bundle, 8), want, strict=True):
+        np.testing.assert_array_equal(a, b)
+    # A row without a gradient gives no pair, so its time does not count.
+    grads = bundle.archive_g.at[3].set(jnp.nan)
+    bundle = _bundle(points, archive_order=order, archive_g=grads)
+    s, _, count = warm_secant_pairs(bundle, 8)
+    assert int(count) == 4
+    np.testing.assert_allclose(s[2], points[4] - points[2], rtol=1e-6)
+
+
+def test_a_rejected_row_loses_its_time(points):
+    losses = jax.vmap(_loss)(points).at[2].set(jnp.nan)
+    bundle = _bundle(points, archive_f=losses, archive_order=jnp.arange(6.0))
+    assert bool(jnp.isnan(bundle.archive_order[2]))
+    assert int(warm_secant_pairs(bundle, 8).count) == 4
+
+
 def test_the_newest_pairs_stay_when_there_are_too_many(points):
     s, _, count = warm_secant_pairs(_bundle(points), 2)
     assert int(count) == 2
@@ -121,10 +158,15 @@ def test_a_step_as_short_as_a_rounding_error_gives_no_pair():
     )
 
 
-def test_rows_of_a_population_optimizer_give_only_the_own_pair(points):
+@pytest.mark.parametrize("order", [None, jnp.arange(6.0)])
+def test_rows_of_a_population_optimizer_give_only_the_own_pair(points, order):
     step = jnp.full(DIM, 0.01)
     bundle = _bundle(
-        points, gradients=False, last_step=step, last_grad_change=A @ step
+        points,
+        gradients=False,
+        last_step=step,
+        last_grad_change=A @ step,
+        archive_order=order,
     )
     s, y, count = warm_secant_pairs(bundle, 8)
     assert int(count) == 1
