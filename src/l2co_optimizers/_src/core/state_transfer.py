@@ -317,7 +317,8 @@ class TransferBundle(eqx.Module):
         ``last_step`` and ``last_grad_change`` are NaN, and the archive
         has no rows (ADR 0016). ``shape`` is neutral (ADR 0018). A
         caller that knows nothing about these fields builds a bundle as
-        before and gets them in the structure of ``x``, so every branch of a ``lax.switch`` agrees on layout.
+        before and gets them in the structure of ``x``, so every branch
+        of a ``lax.switch`` agrees on layout.
         """
         if self.mean is None or self.diag_scale is None:
             absent_mean, absent_diag = read_warm_start_absent(None, self.x)

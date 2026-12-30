@@ -16,7 +16,6 @@ from __future__ import annotations
 import dataclasses
 
 # Third-party
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -51,8 +50,9 @@ from .test_warm_transfer import (
     SWITCHABLE,
     _assert_equal,
     _assert_finite_where_it_was,
-    _bundle,
     _built,
+    _bundle,
+    _float_leaves,
     _no_gradients,
     _states,
 )
@@ -91,9 +91,7 @@ def _shape(diagonal=True, widest=True, narrowest=True) -> Shape:
     )
     if not diagonal:
         shape = dataclasses.replace(shape, has_diagonal=jnp.asarray(False))
-    return gate_shape(
-        shape, jnp.asarray(True), jnp.array([widest, narrowest])
-    )
+    return gate_shape(shape, jnp.asarray(True), jnp.array([widest, narrowest]))
 
 
 def _unit(matrix):
@@ -126,7 +124,7 @@ def _width(covariance):
     return float(jnp.sqrt(jnp.mean(jnp.diagonal(covariance))))
 
 
-#                                                        The slot and its checks
+#                                                       The slot and its checks
 # =============================================================================
 
 
@@ -218,7 +216,16 @@ class TestWriters:
             shape = _shape(widest=False)
             got = write(_bundle(shape=shape), state, jr.key(1), S0)
             np.testing.assert_allclose(got.v, state.v)
-            np.testing.assert_allclose(got.D, shape.diagonal, rtol=1e-5)
+            np.testing.assert_allclose(
+                got.D / got.D[0],
+                shape.diagonal / shape.diagonal[0],
+                rtol=1e-5,
+            )
+            # Its ``tell`` rescales to determinant 1 without changing
+            # ``std``, so anything else would jump in width.
+            logs = jnp.sum(jnp.log(got.D))
+            det = 2.0 * logs + jnp.log1p(jnp.sum(got.v**2))
+            np.testing.assert_allclose(det, 0.0, atol=1e-4)
 
     @pytest.mark.parametrize("name", sorted(SHAPE_WRITERS))
     def test_without_a_sigma_the_width_is_its_own(self, problem, name):
@@ -239,7 +246,9 @@ class TestWriters:
                 continue
             state = write(_bundle(shape=_shape()), state, jr.key(1), S0)
             for i in range(3):
-                rows, state = parts.ask_fn(state, jr.key(i))
+                rows, state = parts.ask_fn(
+                    jnp.full(DIM, 0.3), state, jr.key(i)
+                )
                 losses = jnp.sum((rows - 0.5) ** 2, axis=1)
                 assert bool(jnp.all(jnp.isfinite(rows))), name
                 state = parts.tell_fn(state, rows, losses, jr.key(9 + i))
@@ -301,7 +310,9 @@ class TestWriters:
             got = write(_bundle(shape=bad), state, jr.key(1), S0)
             _assert_equal(got, plain, f"{name} ({path})")
             _assert_equal(
-                write(_bundle(shape=_shape(), **resumed), state, jr.key(1), S0),
+                write(
+                    _bundle(shape=_shape(), **resumed), state, jr.key(1), S0
+                ),
                 write(_bundle(**resumed), state, jr.key(1), S0),
                 f"{name} ({path})",
             )
@@ -311,9 +322,7 @@ class TestWriters:
             same = all(
                 np.array_equal(a, b, equal_nan=True)
                 for a, b in zip(
-                    eqx.filter(jax.tree.leaves(shaped), eqx.is_inexact_array),
-                    eqx.filter(jax.tree.leaves(plain), eqx.is_inexact_array),
-                    strict=True,
+                    _float_leaves(shaped), _float_leaves(plain), strict=True
                 )
             )
             assert same != taken, f"{name} ({path})"

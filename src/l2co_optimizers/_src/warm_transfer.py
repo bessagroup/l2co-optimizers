@@ -1101,6 +1101,11 @@ def _write_crfmnes(shape: Shape, state: PyTree, width: Array) -> dict:
     v = jnp.where(
         shape.has_direction[0], longer * shape.directions[0], state.v
     )
+    # Every ``tell`` rescales ``D`` so that ``D (I + v vᵀ) D`` has
+    # determinant 1 and leaves ``std`` alone. Done here first, that
+    # rescaling does not change the width.
+    log_det = jnp.mean(jnp.log(D)) + 0.5 * jnp.log1p(jnp.sum(v**2)) / D.size
+    D = D / jnp.exp(log_det)
     size = jnp.sqrt(jnp.mean(D**2 * (1.0 + v**2)))
     return {"D": D, "v": v, "std": width / size}
 

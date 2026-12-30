@@ -140,6 +140,10 @@ class TestContract:
         if ports.read_shape is None:
             assert ports.shape_rates is None, name
             return
+        if name == "lbfgs":
+            # Its evidence is its step pairs, which its reader counts.
+            assert ports.shape_rates is None
+            return
         diagonal_rate, direction_rate = ports.shape_rates
         assert diagonal_rate > 0.0, name
         assert direction_rate >= 0.0, name
