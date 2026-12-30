@@ -56,6 +56,7 @@ absence. A writer then reads only usable values or absence.
 | `g_best` | mixed NaN and finite, any infinity | absent |
 | archive row | non-finite `x` entry, non-finite `f` | the row is empty |
 | archive gradient row | mixed or infinite | that row has no gradient. `x` and `f` stay |
+| `mean` | any NaN or infinity | absent: the receiver starts at `x` |
 | `s`, `y` | non-finite, `s = 0`, `s'y <= 0` | the pair is absent |
 
 A usable sigma is clamped to `[1e-6 * s0, 100 * s0]` (`clamp_warm_sigma`,
@@ -148,6 +149,40 @@ These parts did not need a change:
 
 If `x` is the lowest loss handed over, the first three changes give the
 same values as before.
+
+## Update 2026-12-30: a distribution optimizer starts at the mean
+
+An evolution strategy samples around a mean. The last point that it hands
+over is the best sample of its last generation, and a sample is not the
+center. In the round trip of vault card #366, the new center was 0.5 to
+0.8 widths from the old one for most of these optimizers. For ARS,
+OpenAI-ES, Persistent ES and Noise-Reuse ES it was further from the old
+center than a fresh start.
+
+`TransferBundle.mean` existed already (ADR 0015) and was empty under
+`warm`. The switching loop now fills it from the outgoing optimizer's
+`warm_start_read_fn`. The rule:
+
+- If the bundle has a mean and the receiver samples around a mean, the
+  receiver starts at that mean.
+- For all other pairs, the receiver starts at `x`, as before. A gradient
+  optimizer needs a point with a loss and a gradient.
+
+`x` and `f` stay the last point and its measured loss. No path evaluates
+the mean. `build_warm_write_fn` wraps the writer of each optimizer whose
+`full` writer is the distribution writer, and changes only the field
+`mean`. So a point that the receiver stores with a loss stays `x` with
+`f`:
+
+- Gradientless descent and hill climbing move their mean to the best point
+  that they recorded, after each generation. They sample one generation
+  around the sender's mean. If no sample beats `f`, they go on from `x`.
+- Simulated annealing compares its next sample with `f`, although it
+  starts at the mean, because the loss there is not known.
+- Both iAMaLGaM variants count an improvement against `f`.
+
+Risk: nothing measured the loss at the mean. On a function with many local
+minima it can lie in a worse place than the samples.
 
 ## Update 2026-12-30: the lower limit on sigma is `1e-6 * s0`
 

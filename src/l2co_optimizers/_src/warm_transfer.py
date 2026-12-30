@@ -33,6 +33,8 @@ class-specific writer that uses the new slots:
 
 * the evolution strategies in :data:`SHAPE_WRITERS`, ``bfgs``, ``dfp``
   and Rprop: the sender's shape (ADR 0018).
+* every optimizer that samples around a mean: the sender's mean, if it
+  has one, instead of ``x`` (ADR 0016).
 
 A gradient receiver without one of these resets its momentum and
 previous-gradient fields when the iterate moves. Every writer gates the
@@ -81,10 +83,12 @@ from l2co_optimizers._src.core.state_transfer import (
     flat_rows,
     make_write_gradient,
     sanitize_warm_bundle,
+    transfer_spec_for,
     warm_archive_rows,
     warm_gradient_present,
     warm_inverse_curvature,
     warm_location_valid,
+    warm_mean_present,
     warm_pair_present,
     warm_sigma_present,
 )
@@ -1302,6 +1306,29 @@ def _shape_writer(full_write: Callable, name: str) -> Callable:
     return write
 
 
+def _start_at_mean(writer: Callable) -> Callable:
+    """Centre a distribution optimizer on the sender's mean.
+
+    ``writer`` centres it on ``x``, a sample of the sender's last
+    generation. When the bundle holds a mean and the switch moves the
+    iterate, the search starts at that mean instead. Only the ``mean``
+    field changes: a point that the optimizer stores with a loss
+    (gradientless descent, hill climbing, simulated annealing, iAMaLGaM)
+    stays ``x`` with ``f``, because nothing measured the loss at the mean.
+    """
+
+    def write(bundle, opt_state, key, s0):
+        opt_state = writer(bundle, opt_state, key, s0)
+        use = jnp.asarray(bundle.moves_iterate) & warm_mean_present(bundle)
+        mean = jnp.asarray(opt_state.mean)
+        new = jnp.reshape(_flat(bundle.mean), mean.shape)
+        return opt_state.replace(
+            mean=jnp.where(use, new, mean).astype(mean.dtype)
+        )
+
+    return write
+
+
 #                                                                  Registry
 # =============================================================================
 
@@ -1449,6 +1476,9 @@ def build_warm_write_fn(
         def writer(bundle, opt_state, key, s0):
             del key, s0
             return full_write(bundle, opt_state)
+
+    if transfer_spec_for(name, family).writer == "distribution":
+        writer = _start_at_mean(writer)
 
     def warm_write(
         bundle: TransferBundle,

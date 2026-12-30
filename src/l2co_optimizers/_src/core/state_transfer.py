@@ -134,6 +134,7 @@ __all__ = [
     "warm_init_scale",
     "warm_inverse_curvature",
     "warm_location_valid",
+    "warm_mean_present",
     "warm_pair_present",
     "warm_sigma_present",
 ]
@@ -262,7 +263,9 @@ class TransferBundle(eqx.Module):
         ``x``. NaN when the outgoing optimizer has no mean, which is the
         default: l2co's ``warm_start_point`` reads a non-finite mean as
         "no mean" and falls back to ``x``. Filled by a warm-start reader
-        (:func:`build_warm_start_reader`, ADR 0015).
+        (:func:`build_warm_start_reader`, ADR 0015). Under ``warm`` a
+        distribution optimizer starts at it, next to the measured ``x``
+        and ``f`` (ADR 0016). Nothing measured a loss there.
     diag_scale : PyTree
         The square root of the outgoing diagonal covariance, normalized
         to RMS 1, with the structure of ``x``. All ones when the
@@ -1789,6 +1792,22 @@ def warm_gradient_present(bundle: TransferBundle) -> Array:
     return _all_finite(bundle.g_best)
 
 
+def warm_mean_present(bundle: TransferBundle) -> Array:
+    """Whether ``bundle.mean`` is a usable mean: every entry finite.
+
+    Parameters
+    ----------
+    bundle : TransferBundle
+        The bundle.
+
+    Returns
+    -------
+    Array
+        Scalar boolean.
+    """
+    return _all_finite(bundle.mean)
+
+
 def warm_pair_present(bundle: TransferBundle) -> Array:
     """Whether the secant pair is usable: finite, ``s != 0`` and ``s'y > 0``.
 
@@ -1888,6 +1907,7 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
       (:func:`clamp_warm_sigma`) and gets :data:`CONF_EXACT`: the
       sender's ``conf_sigma`` is ignored under ``warm``.
     * ``g_best`` with any non-finite entry: all NaN.
+    * ``mean`` with any non-finite entry: all NaN.
     * an archive row with a non-finite ``x`` entry or a non-finite
       ``f``: all NaN, ``x``, ``f`` and ``g`` alike. A valid row whose
       gradient is not all finite keeps ``x`` and ``f`` and gets a NaN
@@ -1915,6 +1935,8 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
 
     g_ok = warm_gradient_present(bundle)
     g_best = _tree_where(g_ok, bundle.g_best, _nan_like(bundle.g_best))
+    mean_ok = warm_mean_present(bundle)
+    mean = _tree_where(mean_ok, bundle.mean, _nan_like(bundle.mean))
 
     rows_ok = warm_archive_rows(bundle)
     archive_x = _where_rows(rows_ok, bundle.archive_x)
@@ -1936,7 +1958,7 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
         sigma=sigma,
         conf_sigma=conf,
         moves_iterate=moves,
-        mean=bundle.mean,
+        mean=mean,
         diag_scale=bundle.diag_scale,
         g_best=g_best,
         archive_x=archive_x,
