@@ -78,6 +78,8 @@ no `warm` writer reads it.
 - `full` and `cold` are unchanged.
 - Round trip at d = 10. "Shape distance" ignores the overall scale of a
   matrix, which `std` carries. 0 is identical.
+  Measured before `warm` moved its start to the last point (ADR 0016), which
+  does not change what a shape write does.
 
 | Optimizer | Shape distance before | after |
 |---|---|---|
