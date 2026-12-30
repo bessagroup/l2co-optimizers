@@ -261,6 +261,15 @@ class TestWriters:
             taken = write(_bundle(shape=_shape()), own, jr.key(1), S0)
             assert float(taken.C[0]) < float(taken.C[-1])
 
+    @pytest.mark.parametrize("name", ["iamalgamfull", "iamalgamunivariate"])
+    def test_iamalgam_also_takes_the_incumbent(self, problem, name):
+        """The shape write keeps the move of its best point to ``x``."""
+        for _path, write, state in _states(problem, name):
+            bundle = _bundle(shape=_shape())
+            got = write(bundle, state, jr.key(1), S0)
+            np.testing.assert_allclose(got.best_solution_shaped, bundle.x)
+            np.testing.assert_allclose(got.best_fitness_shaped, bundle.f)
+
     def test_rprop_takes_the_ratios(self, problem):
         for _path, write, state in _states(problem, "rprop"):
             got = write(_bundle(shape=_shape()), state, jr.key(1), S0)

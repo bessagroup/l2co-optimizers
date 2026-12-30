@@ -37,6 +37,10 @@ absent. So every caller that builds a bundle today keeps its layout.
 | `last_step` (`s`) | as `x` | all NaN |
 | `last_grad_change` (`y`) | as `x` | all NaN |
 
+Under `warm`, `x` is the last point of the outgoing optimizer, not the
+best point of the run. `f` is its measured loss and `g_best` is the
+gradient at `x`. See the 2026-12-30 update below.
+
 An archive row that is all NaN is empty. The `full` writers do not read
 these fields. `full` stays byte-identical.
 
@@ -88,7 +92,8 @@ modules (`warm_seed`).
 | `bfgs`, `dfp` | on a jump: the inverse Hessian becomes `h0 * I`, updated once with the pair by the receiver's own formula. Only a single-array parameter is written. |
 | `trustconstr` | on a jump: `B = I / h0`, updated with the pair, `first` cleared so that scipy's `init_scale="auto"` does not rescale it. The trust radius is `sigma * sqrt(n)`. |
 | `ipopt` | on a jump with `g_best`: `x` and `g_best` become IPOPT's last point, in its scaled units. The memory holds the pair, with `sigma = df * s'y / s's`, or is empty with `sigma = df / h0`. |
-| DE, SHADE, PSO | on a jump: the population is `warm_population`: `x` and the archive rows, distinct, best first, then the gap filled around `x` at sigma (else `s0`). Filled rows have fitness `+inf`. PSO's personal bests are the same rows. |
+| DE, SHADE, PSO | on a jump: the population is `warm_population`: `x` and the archive rows, distinct, best first, then the gap filled around `x` at sigma (else `s0`). `x` always has a row. Filled rows have fitness `+inf`. PSO's personal bests are the same rows. `best_solution` and `best_fitness` take the best row when it is better. |
+| gradientless descent, hill climbing, simulated annealing, both iAMaLGaM variants | on a jump: the point and the loss that the optimizer returns to or compares with become `x` and `f`. |
 | TuRBO, RBF trust region | on a jump: `x` and the archive rows enter the model's ring buffer (rows it holds already drop out), the centre is `x`, the counters reset. With a usable sigma the region's size (`length`, `radius`) is sigma, clipped to the optimizer's bounds. |
 | every other optimizer | `full` on the sanitized bundle |
 
@@ -96,11 +101,52 @@ modules (`warm_seed`).
 `warm_inverse_curvature(bundle)`. It is the first usable value of:
 
 1. the pair: `s'y / y'y`.
-2. the archive's mean loss gap above `f`: `sigma**2 * d / (2 *
-   mean_gap)`, the inverse of the mean curvature of a quadratic sampled
-   at RMS width sigma per coordinate.
+2. the archive's mean loss gap above the lowest loss handed over (`f` or
+   an archive row): `sigma**2 * d / (2 * mean_gap)`, the inverse of the
+   mean curvature of a quadratic sampled at RMS width sigma per
+   coordinate.
 3. the first step: `sigma / rms(g_best)`, so that the first step
    `h0 * g` has RMS length sigma.
+
+## Update 2026-12-30: `x` is the last point
+
+l2co ADR 0031 now fills the `warm` bundle from the last point of the
+outgoing optimizer. That is the last evaluated iterate of a gradient
+optimizer, or the best row of the last generation of a population
+optimizer. `x`, `f` and `g_best` all come from that point. The scale,
+the secant pair and the archive already described the recent region.
+
+The field keeps the name `g_best`, because a rename breaks every caller
+that builds a bundle. The name is historical: the field is the gradient
+at `x`. `full` still hands over the best point of the run.
+
+An archive row can now be better than `x`. These parts assumed that `x`
+is the best point, and they changed:
+
+- `warm_population` and the trust-region writers kept only the best rows.
+  `x` now always has a place, also when enough better rows exist to fill
+  every place.
+- The DE, SHADE and PSO writers compared `f` with `best_fitness`. They
+  now compare the best row that they store.
+- `warm_inverse_curvature` measured the loss gap above `f`. After a
+  stall, most rows lie below `f`. It now measures the gap above the
+  lowest loss handed over.
+- Gradientless descent, hill climbing, simulated annealing and iAMaLGaM
+  keep a record of their own best point or loss. If a returning receiver
+  had a better record from an older place, the first two moved back there
+  after one generation. A new writer sets the record to `x` and `f`.
+
+These parts did not need a change:
+
+- The mutation GAs store copies of `x` with loss `f`, a measured pair.
+- The TuRBO and RBF centre is `x` with loss `f`. The centre moves when a
+  new candidate beats `f`.
+- The L-BFGS writer stores `x - s` and `g_best - y`. For a gradient
+  sender, `x` is now always the current end of the pair, so the two
+  agree also after a stall.
+
+If `x` is the lowest loss handed over, the first three changes give the
+same values as before.
 
 ## Consequences
 
