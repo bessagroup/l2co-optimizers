@@ -97,6 +97,7 @@ import optax
 from jaxtyping import Array, Bool, Float, PyTree
 
 # Local
+from l2co_optimizers._src.core.shape import Shape, sanitize_shape
 from l2co_optimizers._src.core.typing import (
     TransferReadFunction,
     TransferWriteFunction,
@@ -203,6 +204,11 @@ def _archive_rows(archive_x: PyTree) -> int:
     return int(jnp.shape(leaves[0])[0]) if leaves else 0
 
 
+def _num_dims(x: PyTree) -> int:
+    """The number of entries of one solution ``x``."""
+    return sum(int(jnp.size(leaf)) for leaf in jax.tree.leaves(x))
+
+
 class TransferBundle(eqx.Module):
     """What crosses a switch.
 
@@ -279,6 +285,12 @@ class TransferBundle(eqx.Module):
         The gradient change ``y`` that pairs with ``last_step``: the
         gradient at the current centre minus the gradient at the
         previous one. All NaN when absent.
+    shape : Shape
+        The shape the outgoing optimizer learned: which directions are
+        wide and which are narrow, over the raveled ``x``, without a size
+        (ADR 0012). Neutral when absent, which is the default: all ones,
+        with no part present. Only the ``warm`` writers read it (ADR
+        0017).
     """
 
     x: PyTree
@@ -296,13 +308,14 @@ class TransferBundle(eqx.Module):
     archive_g: PyTree = None
     last_step: PyTree = None
     last_grad_change: PyTree = None
+    shape: Shape = None
 
     def __post_init__(self) -> None:
         """Fill every omitted optional field with its "absent" value.
 
         ``mean`` is NaN and ``diag_scale`` ones (ADR 0015). ``g_best``,
         ``last_step`` and ``last_grad_change`` are NaN, and the archive
-        has no rows (ADR 0016). A caller that knows nothing about these
+        has no rows (ADR 0016). ``shape`` is neutral (ADR 0017). A caller that knows nothing about these
         fields builds a bundle as before and gets them in the structure
         of ``x``, so every branch of a ``lax.switch`` agrees on layout.
         """
@@ -324,6 +337,8 @@ class TransferBundle(eqx.Module):
             self.archive_g = jax.tree.map(
                 lambda leaf: jnp.full_like(leaf, jnp.nan), self.archive_x
             )
+        if self.shape is None:
+            self.shape = Shape.neutral(_num_dims(self.x), jnp.asarray(1.0))
 
     @classmethod
     def absent(cls, x: PyTree, f: Float[Array, ""]) -> TransferBundle:
@@ -1865,6 +1880,8 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
       gradient.
     * the secant pair, unless finite with ``s != 0`` and ``s'y > 0``:
       all NaN.
+    * a part of the shape that is not finite, or not positive:
+      :func:`~l2co_optimizers._src.core.shape.sanitize_shape` (ADR 0017).
 
     Parameters
     ----------
@@ -1913,6 +1930,7 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
         archive_g=archive_g,
         last_step=last_step,
         last_grad_change=last_grad_change,
+        shape=sanitize_shape(bundle.shape),
     )
 
 
@@ -1926,7 +1944,9 @@ def _flat(tree: PyTree) -> Array:
     )
 
 
-def warm_inverse_curvature(bundle: TransferBundle) -> tuple[Array, Array]:
+def warm_inverse_curvature(
+    bundle: TransferBundle, metric: Array | None = None
+) -> tuple[Array, Array]:
     """The size ``h0`` of a quasi-Newton receiver's first inverse Hessian.
 
     Read from a sanitized bundle, in this order (ADR 0016):
@@ -1944,6 +1964,11 @@ def warm_inverse_curvature(bundle: TransferBundle) -> tuple[Array, Array]:
     ----------
     bundle : TransferBundle
         A bundle from :func:`sanitize_warm_bundle`.
+    metric : Array or None, optional
+        A symmetric positive definite matrix ``M`` with a mean diagonal
+        of 1. The first inverse Hessian is then ``h0 M`` instead of ``h0
+        I`` (ADR 0017), and ``h0`` is measured for it: ``M y`` replaces
+        ``y`` in ``y'y`` and ``M g_best`` replaces ``g_best``.
 
     Returns
     -------
@@ -1952,7 +1977,7 @@ def warm_inverse_curvature(bundle: TransferBundle) -> tuple[Array, Array]:
     """
     s, y = _flat(bundle.last_step), _flat(bundle.last_grad_change)
     pair_ok = warm_pair_present(bundle)
-    yy = jnp.dot(y, y)
+    yy = jnp.dot(y, y if metric is None else metric @ y)
     h_pair = jnp.dot(s, y) / jnp.where(yy > 0.0, yy, 1.0)
     pair_ok = pair_ok & (yy > 0.0) & jnp.isfinite(h_pair) & (h_pair > 0.0)
 
@@ -1972,7 +1997,9 @@ def warm_inverse_curvature(bundle: TransferBundle) -> tuple[Array, Array]:
         & (h_gap > 0.0)
     )
 
-    g_rms = _rms(bundle.g_best)
+    g_rms = _rms(
+        bundle.g_best if metric is None else metric @ _flat(bundle.g_best)
+    )
     g_ok = warm_gradient_present(bundle) & (g_rms > 0.0)
     h_step = sigma / jnp.where(g_ok, g_rms, 1.0)
     step_ok = sigma_ok & g_ok & jnp.isfinite(h_step) & (h_step > 0.0)
@@ -2054,7 +2081,8 @@ class TransferSpec(eqx.Module):
         :data:`~l2co_optimizers._src.core.switch_ports.SHAPE_READERS`, or
         ``"none"``.
     shape_rates : tuple[tuple[str, ...], tuple[str, ...]]
-        The evosax parameters whose sum is the fraction of the diagonal,
+        Not used by ``shape="pairs"``, whose evidence is the pairs. The
+        evosax parameters whose sum is the fraction of the diagonal,
         and of a direction, one update replaces. Required with a shape:
         an optimizer whose rate is unknown declares no shape (ADR 0012).
     restart_keeps : tuple[str, ...]
@@ -2158,7 +2186,8 @@ TRANSFER_OVERRIDES: dict[str, TransferSpec] = {
     # do not even share a shape.
     "sm3": TransferSpec(FAMILY_GRADIENT, "none", "none"),
     # Its last accepted step is in the state; nothing survives a write.
-    "lbfgs": TransferSpec(FAMILY_GRADIENT, "lbfgs", "none"),
+    # Its memory of step pairs describes a shape (ADR 0012).
+    "lbfgs": TransferSpec(FAMILY_GRADIENT, "lbfgs", "none", shape="pairs"),
     # The solvers that evaluate the objective themselves (ADR 0011). The
     # trial step they are about to take is in the state; after the
     # ``reset`` handshake they restart from H = I (or steepest descent)

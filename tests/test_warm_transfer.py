@@ -640,7 +640,7 @@ class TestQuasiNewtonWriters:
         memory = optax.scale_by_lbfgs(state[0].weights_memory.shape[0])
         got, _ = memory.update(A @ x, state[0], x)
         clean = sanitize_warm_bundle(bundle, S0)
-        H, _ = warm_inverse_hessian(clean, DIM, "bfgs")
+        H, _ = warm_inverse_hessian(clean, "bfgs")
         np.testing.assert_allclose(got, H @ (A @ x), rtol=1e-2, atol=1e-3)
 
     def test_lbfgs_takes_a_first_step_without_a_pair(self, problem):
@@ -660,7 +660,7 @@ class TestQuasiNewtonWriters:
         update_class, _ = _built(problem, name)
         _, state = _write(problem, name, path="update_class")
         clean = sanitize_warm_bundle(_bundle(), S0)
-        expected, _ = warm_inverse_hessian(clean, DIM, name)
+        expected, _ = warm_inverse_hessian(clean, name)
         f_info = state.solver_state.f_info
         operator = getattr(f_info, "hessian_inv", None)
         if operator is not None:
@@ -672,7 +672,7 @@ class TestQuasiNewtonWriters:
     def test_trustconstr_hessian_and_radius(self, problem):
         _, state = _write(problem, "trustconstr", path="update_class")
         clean = sanitize_warm_bundle(_bundle(), S0)
-        H, _ = warm_inverse_hessian(clean, DIM, "bfgs")
+        H, _ = warm_inverse_hessian(clean, "bfgs")
         np.testing.assert_allclose(
             state.B, jnp.linalg.inv(H), rtol=1e-4, atol=1e-6
         )
@@ -699,9 +699,7 @@ class TestQuasiNewtonWriters:
             ("archive", points @ A),
         ):
             bundle = _bundle(archive_g=grads, **fields)
-            H, _ = warm_inverse_hessian(
-                sanitize_warm_bundle(bundle, S0), DIM, name
-            )
+            H, _ = warm_inverse_hessian(sanitize_warm_bundle(bundle, S0), name)
             # The affine-invariant distance to the inverse of A: zero when
             # they are equal, and every direction counts the same.
             root = jnp.sqrt(A)

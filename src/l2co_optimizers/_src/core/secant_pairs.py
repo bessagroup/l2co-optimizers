@@ -1,10 +1,16 @@
-"""Step pairs: the curvature that the archive of a run holds (ADR 0017).
+"""Step pairs: curvature from an archive, and a shape from a memory.
 
 A step pair ``(s, y)`` is a step and the change in gradient along it. It
 measures the curvature of the function in that direction, whatever chose
-the step. :func:`warm_secant_pairs` builds pairs from the gradients in the
-archive of a ``warm`` bundle, for the quasi-Newton receivers. A pair counts
-only if it passes :func:`usable_pairs`.
+the step. Two parts of the ``warm`` transfer state use pairs (ADR 0017):
+
+* :func:`warm_secant_pairs` builds pairs from the gradients in the
+  archive, for the quasi-Newton receivers;
+* :func:`shape_from_pairs` turns pairs into a
+  :class:`~l2co_optimizers._src.core.shape.Shape` (ADR 0012, "Shapes from
+  step pairs"), for a sender that stores pairs (L-BFGS).
+
+Both keep a pair only if it passes :func:`usable_pairs`.
 """
 
 #                                                                       Modules
@@ -13,15 +19,23 @@ only if it passes :func:`usable_pairs`.
 # Standard
 from __future__ import annotations
 
+import dataclasses
 from typing import NamedTuple
 
 # Third-party
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax.flatten_util import ravel_pytree
 from jaxtyping import Array, Bool, Float, Int, PyTree
 
 # Local
+from l2co_optimizers._src.core.shape import (
+    DIRECTION_THRESHOLD,
+    EIGENVALUE_FLOOR,
+    Shape,
+    normalize_shape,
+)
 from l2co_optimizers._src.core.state_transfer import (
     TransferBundle,
     _flat,
@@ -41,6 +55,7 @@ __status__ = "Stable"
 __all__ = [
     "SecantPairs",
     "inverse_update",
+    "shape_from_pairs",
     "usable_pairs",
     "warm_secant_pairs",
     "with_newest_pair",
@@ -53,6 +68,12 @@ PAIR_COSINE_MIN = 1e-8
 #: Shortest step, relative to ``max(|x|, 1)``, whose gradient change is
 #: more than rounding error (ADR 0012).
 PAIR_STEP_MIN = 1e-8
+
+#: Pairs a fitted diagonal needs, and the largest relative residual
+#: ``|Y - S diag(h)| / |Y|`` it may leave. ADR 0012 planned 0.5, which let
+#: a wrong diagonal through on a rotated function (ADR 0017).
+DIAGONAL_MIN_PAIRS = 3
+DIAGONAL_MAX_RESIDUAL = 0.25
 
 
 class SecantPairs(NamedTuple):
@@ -204,6 +225,10 @@ def with_newest_pair(bundle: TransferBundle) -> TransferBundle:
     )
 
 
+#                                                        A shape from pairs
+# =============================================================================
+
+
 def inverse_update(
     H: Float[Array, "d d"], s: Float[Array, " d"], y: Float[Array, " d"]
 ) -> Float[Array, "d d"]:
@@ -211,6 +236,129 @@ def inverse_update(
     rho = 1.0 / jnp.dot(s, y)
     left = jnp.eye(H.shape[0], dtype=H.dtype) - rho * jnp.outer(s, y)
     return left @ H @ left.T + rho * jnp.outer(s, s)
+
+
+def shape_from_pairs(
+    s: Float[Array, "m d"], y: Float[Array, "m d"], x: Float[Array, " d"]
+) -> Shape:
+    """The search shape that step pairs describe (ADR 0012, ADR 0017).
+
+    The diagonal is fitted per coordinate, ``h_j = sum_i s_ij y_ij /
+    sum_i s_ij²``. It counts as measured with at least three pairs, every
+    ``h_j`` positive and a relative residual below 0.25, so a function
+    whose valleys are not aligned with the axes switches it off.
+
+    The directions are the extreme eigenvectors of the inverse Hessian
+    that the pairs build, after scaling by the diagonal: BFGS updates in
+    order, from a multiple of the identity. That matrix is positive
+    definite whatever the pairs are, where a direct fit of the curvature
+    in the span of nearly parallel steps is not. The widest direction has
+    the largest eigenvalue and the narrowest the smallest. Their
+    stretches are relative to the diagonal, or without one to the
+    geometric mean of all eigenvalues.
+
+    The evidence is in the pairs, so no rate is needed: with too few of
+    them the parts are absent. The cost is linear in ``d``, because the
+    matrix differs from a multiple of the identity only in the span of
+    the steps and gradient changes.
+
+    Parameters
+    ----------
+    s, y : Float[Array, "m d"]
+        Steps and gradient changes, oldest first. Rows that
+        :func:`usable_pairs` rejects, such as an empty row of zeros, do
+        not count.
+    x : Float[Array, " d"]
+        A point near them.
+
+    Returns
+    -------
+    Shape
+        At the scale the pairs were measured at: the geometric mean of
+        their RMS step lengths.
+    """
+    num_dims = x.shape[0]
+    keep = usable_pairs(s, y, x)
+    count = jnp.sum(keep)
+    some = count > 0
+    s = jnp.where(keep[:, None], s, 0.0)
+    y = jnp.where(keep[:, None], y, 0.0)
+
+    def log_mean(values):
+        logs = jnp.log(jnp.where(keep, values, 1.0))
+        return jnp.exp(jnp.sum(logs) / jnp.maximum(count, 1))
+
+    scale = log_mean(jnp.linalg.norm(s, axis=1) / jnp.sqrt(num_dims))
+
+    # The diagonal.
+    moved = jnp.sum(s**2, axis=0)
+    h = jnp.sum(s * y, axis=0) / jnp.where(moved > 0.0, moved, 1.0)
+    residual = jnp.linalg.norm(y - s * h) / jnp.where(
+        some, jnp.linalg.norm(y), 1.0
+    )
+    has_diagonal = (
+        (count >= DIAGONAL_MIN_PAIRS)
+        & jnp.all(jnp.isfinite(h) & (h > 0.0))
+        & (residual < DIAGONAL_MAX_RESIDUAL)
+    )
+    h = jnp.where(has_diagonal, h, 1.0)
+    h = jnp.maximum(h, EIGENVALUE_FLOOR * jnp.max(h))
+    diagonal = 1.0 / jnp.sqrt(h)
+
+    # The inverse Hessian of the pairs, in an orthonormal basis of their
+    # span. Outside it, the matrix is ``start * I``.
+    s, y = s / diagonal, y * diagonal
+    basis, _ = jnp.linalg.qr(jnp.concatenate([s, y]).T)
+    inside_s, inside_y = s @ basis, y @ basis
+    # Each pair bounds the inverse curvature by s'y / y'y and s's / s'y;
+    # the start is between the two, averaged over the pairs.
+    ratio = jnp.linalg.norm(s, axis=1) / jnp.where(
+        keep, jnp.linalg.norm(y, axis=1), 1.0
+    )
+    start = log_mean(ratio)
+    inner = basis.shape[1]
+
+    def update(H, pair):
+        use, one_s, one_y = pair
+        # A stand-in keeps the unused branch finite.
+        one_s = jnp.where(use, one_s, 1.0)
+        one_y = jnp.where(use, one_y, 1.0)
+        return jnp.where(use, inverse_update(H, one_s, one_y), H), None
+
+    H, _ = jax.lax.scan(
+        update, start * jnp.eye(inner), (keep, inside_s, inside_y)
+    )
+    finite = some & jnp.all(jnp.isfinite(H))
+    H = jnp.where(finite, 0.5 * (H + H.T), jnp.eye(inner))
+    values, vectors = jnp.linalg.eigh(H)
+    values = jnp.maximum(values, EIGENVALUE_FLOOR * values[-1])
+    middle = jnp.exp(
+        (jnp.sum(jnp.log(values)) + (num_dims - inner) * jnp.log(start))
+        / num_dims
+    )
+    middle = jnp.where(has_diagonal, 1.0, middle)
+    stretches = jnp.stack([values[-1], values[0]]) / middle
+    present = (
+        (num_dims > 1)
+        & finite
+        & jnp.stack(
+            [
+                stretches[0] > DIRECTION_THRESHOLD,
+                stretches[1] < 1.0 / DIRECTION_THRESHOLD,
+            ]
+        )
+    )
+    shape = normalize_shape(
+        Shape(
+            scale=scale,
+            diagonal=diagonal,
+            directions=(basis @ vectors[:, jnp.array([-1, 0])]).T,
+            stretches=stretches,
+            has_diagonal=has_diagonal,
+            has_direction=present,
+        )
+    )
+    return dataclasses.replace(shape, scale=scale)
 
 
 # =============================================================================

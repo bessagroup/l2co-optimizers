@@ -31,6 +31,9 @@ class-specific writer that uses the new slots:
   search tries, from sigma (ADR 0017). ``nonlinearcg`` also gets its
   previous direction from the secant pair.
 
+* the evolution strategies in :data:`SHAPE_WRITERS`, ``bfgs``, ``dfp``
+  and Rprop: the sender's shape (ADR 0018).
+
 A gradient receiver without one of these resets its momentum and
 previous-gradient fields when the iterate moves. Every writer gates the
 work that a jump justifies on ``bundle.moves_iterate``, which the
@@ -62,6 +65,11 @@ from l2co_optimizers._src.core.secant_pairs import (
     inverse_update,
     warm_secant_pairs,
     with_newest_pair,
+)
+from l2co_optimizers._src.core.shape import (
+    Shape,
+    shape_matrix,
+    shape_present,
 )
 from l2co_optimizers._src.core.state_transfer import (
     ADAM_STYLE,
@@ -396,7 +404,9 @@ def _rmsprop_writer(full_write: Callable, learning_rate: float) -> Callable:
     return write
 
 
-def _rprop_writer(full_write: Callable) -> Callable:
+def _rprop_writer(
+    full_write: Callable, min_step_size: float, max_step_size: float
+) -> Callable:
     """Rprop: step sizes from sigma, the first step's sign from ``g_best``.
 
     The ``full`` writer rescales ``step_sizes`` to RMS sigma and zeros
@@ -404,6 +414,10 @@ def _rprop_writer(full_write: Callable) -> Callable:
     its next step, so a zero buffer spends the first iteration standing
     still. With a gradient, ``prev_updates = step_sizes * sign(g)``
     makes that first iteration a descent step of the written size.
+
+    When the shape has a diagonal, the step sizes take its ratios: a wide
+    coordinate gets a long step. They stay at RMS sigma, up to the clip to
+    Rprop's own bounds (ADR 0018).
     """
 
     def write(bundle, opt_state, key, s0):
@@ -412,6 +426,23 @@ def _rprop_writer(full_write: Callable) -> Callable:
         steps = _find_fields(opt_state, "step_sizes")
         if not steps:
             return opt_state
+        shape = bundle.shape
+        widths = shape.diagonal / _rms(shape.diagonal)
+        profiled = jnp.asarray(bundle.moves_iterate) & shape.has_diagonal
+
+        def profile(value):
+            _, unravel = ravel_pytree(bundle.x)
+            size = jnp.where(
+                warm_sigma_present(bundle), bundle.sigma, _rms(value)
+            )
+            new = jax.tree.map(
+                lambda leaf: jnp.clip(leaf, min_step_size, max_step_size),
+                _like(unravel(size * widths), value),
+            )
+            return _where(profiled, new, value)
+
+        opt_state = _map_fields(opt_state, {"step_sizes": profile})
+        steps = _find_fields(opt_state, "step_sizes")
         seed = jnp.asarray(bundle.moves_iterate) & warm_gradient_present(
             bundle
         )
@@ -554,21 +585,21 @@ def _dfp_inverse(H: Array, s: Array, y: Array) -> Array:
 
 
 def warm_inverse_hessian(
-    bundle: TransferBundle, num_dims: int, update: str = "bfgs"
+    bundle: TransferBundle, update: str = "bfgs"
 ) -> tuple[Array, Array]:
     """A quasi-Newton receiver's first inverse Hessian, from the bundle.
 
-    ``h0 * I`` (:func:`~l2co_optimizers._src.core.state_transfer.
+    ``h0 * M`` (:func:`~l2co_optimizers._src.core.state_transfer.
     warm_inverse_curvature`), then one update with each pair of
     :func:`~l2co_optimizers._src.core.secant_pairs.warm_secant_pairs`,
     oldest first (ADR 0017). An update that is not finite is skipped.
+    ``M`` is the bundle's shape at a mean diagonal of 1, or the identity
+    when there is none (ADR 0018).
 
     Parameters
     ----------
     bundle : TransferBundle
         A sanitized bundle.
-    num_dims : int
-        The number of parameters.
     update : str
         ``"bfgs"`` or ``"dfp"``: the receiver's own inverse update.
 
@@ -577,7 +608,8 @@ def warm_inverse_hessian(
     tuple[Array, Array]
         ``(H, usable)``.
     """
-    h0, h_ok = warm_inverse_curvature(with_newest_pair(bundle))
+    metric = _unit_matrix(bundle.shape)
+    h0, h_ok = warm_inverse_curvature(with_newest_pair(bundle), metric)
     # Every neighboring pair of rows, and the bundle's own pair.
     limit = max(bundle.archive_f.shape[0], 1)
     s, y, count = warm_secant_pairs(bundle, limit)
@@ -588,9 +620,7 @@ def warm_inverse_hessian(
         new = step(H, jnp.where(use, s_i, 1.0), jnp.where(use, y_i, 1.0))
         return jnp.where(use & jnp.all(jnp.isfinite(new)), new, H), None
 
-    H, _ = jax.lax.scan(
-        one, h0 * jnp.eye(num_dims), (jnp.arange(limit) < count, s, y)
-    )
+    H, _ = jax.lax.scan(one, h0 * metric, (jnp.arange(limit) < count, s, y))
     return H, h_ok
 
 
@@ -727,8 +757,7 @@ def _optimistix_writer(update: str) -> Callable:
         matrix = getattr(operator, "pytree", None)
         if matrix is None or jnp.ndim(matrix) != 2:
             return opt_state
-        n = matrix.shape[0]
-        H, ok = warm_inverse_hessian(bundle, n, update)
+        H, ok = warm_inverse_hessian(bundle, update)
         new = H if inverse else jnp.linalg.inv(H)
         apply = (
             jnp.asarray(bundle.moves_iterate) & ok & jnp.all(jnp.isfinite(new))
@@ -1034,6 +1063,188 @@ def _trust_region_writer(
     return write
 
 
+#                                                             Shape writers
+# =============================================================================
+
+
+def _unit_matrix(shape: Shape) -> Array:
+    """The shape as a matrix whose mean diagonal is 1.
+
+    An optimizer that samples ``width * N(0, M)`` with it then has an RMS
+    width per coordinate of exactly ``width``.
+    """
+    matrix = shape_matrix(shape)
+    return matrix / jnp.mean(jnp.diagonal(matrix))
+
+
+def _roots(matrix: Array) -> tuple[Array, Array, Array]:
+    """``(vectors, roots, root matrix)`` of a positive definite matrix."""
+    values, vectors = jnp.linalg.eigh(matrix)
+    roots = jnp.sqrt(jnp.maximum(values, 1e-12 * values[-1]))
+    return vectors, roots, (vectors * roots) @ vectors.T
+
+
+def _spread(values: Array) -> Array:
+    """RMS of per-coordinate widths."""
+    return jnp.sqrt(jnp.mean(jnp.square(values)))
+
+
+def _write_crfmnes(shape: Shape, state: PyTree, width: Array) -> dict:
+    """``D`` and ``v`` of ``std² D (I + v vᵀ) D``.
+
+    ``v`` only widens, so it takes the widest direction and never the
+    narrowest. Without one the receiver keeps its own ``v``: its update
+    divides by ``|v|``, so zero is not possible.
+    """
+    D = jnp.where(shape.has_diagonal, shape.diagonal, 1.0)
+    longer = jnp.sqrt(jnp.maximum(shape.stretches[0] - 1.0, 0.0))
+    v = jnp.where(
+        shape.has_direction[0], longer * shape.directions[0], state.v
+    )
+    size = jnp.sqrt(jnp.mean(D**2 * (1.0 + v**2)))
+    return {"D": D, "v": v, "std": width / size}
+
+
+def _write_cov(shape: Shape, state: PyTree, width: Array) -> dict:
+    """``C`` of ``std² C``, with its eigenvectors and their roots."""
+    C = _unit_matrix(shape)
+    vectors, roots, _ = _roots(C)
+    return {"C": C, "B": vectors, "D": roots, "std": width}
+
+
+def _write_root(field: str) -> Callable:
+    """``M`` of ``std² M Mᵀ`` or ``B`` of ``std² Bᵀ B``."""
+
+    def write(shape: Shape, state: PyTree, width: Array) -> dict:
+        return {field: _roots(_unit_matrix(shape))[2], "std": width}
+
+    return write
+
+
+def _write_cov_diag(shape: Shape, state: PyTree, width: Array) -> dict:
+    """``C``, a vector of variances, and its root ``D``."""
+    D = shape.diagonal / _spread(shape.diagonal)
+    return {"C": D**2, "D": D, "std": width}
+
+
+def _write_std(shape: Shape, state: PyTree, width: Array) -> dict:
+    """One ``std`` per coordinate."""
+    return {"std": width * shape.diagonal / _spread(shape.diagonal)}
+
+
+def _write_iamalgam(shape: Shape, state: PyTree, width: Array) -> dict:
+    """``C`` of ``C + std² I``; the round part ``std²`` is zero.
+
+    Its next ``tell`` sets ``std`` from its schedule again.
+    """
+    return {"C": width**2 * _unit_matrix(shape), "std": 0.0}
+
+
+def _write_iamalgam_diag(shape: Shape, state: PyTree, width: Array) -> dict:
+    """``C`` of the widths ``std + sqrt(C)``; ``std`` is zero."""
+    D = shape.diagonal / _spread(shape.diagonal)
+    return {"C": (width * D) ** 2, "std": 0.0}
+
+
+def _any_part(shape: Shape) -> Array:
+    return shape_present(shape)
+
+
+def _diagonal_part(shape: Shape) -> Array:
+    return shape.has_diagonal
+
+
+def _widening_parts(shape: Shape) -> Array:
+    return shape.has_diagonal | shape.has_direction[0]
+
+
+def _width_scaled(factor: Callable) -> Callable:
+    """The RMS width ``rms(std) * sqrt(mean factor)`` of a state."""
+    return lambda st: _spread(st.std) * jnp.sqrt(jnp.mean(factor(st)))
+
+
+SHAPE_WRITERS: dict[str, tuple[Callable, Callable, Callable]] = {
+    "crfmnes": (
+        _write_crfmnes,
+        _widening_parts,
+        _width_scaled(lambda st: st.D**2 * (1.0 + st.v**2)),
+    ),
+    "cmaes": (
+        _write_cov,
+        _any_part,
+        _width_scaled(lambda st: jnp.diagonal(st.C)),
+    ),
+    "sepcmaes": (
+        _write_cov_diag,
+        _diagonal_part,
+        _width_scaled(lambda st: st.C),
+    ),
+    "maes": (
+        _write_root("M"),
+        _any_part,
+        _width_scaled(lambda st: jnp.sum(st.M**2, axis=1)),
+    ),
+    "xnes": (
+        _write_root("B"),
+        _any_part,
+        _width_scaled(lambda st: jnp.sum(st.B**2, axis=0)),
+    ),
+    **dict.fromkeys(
+        ("snes", "simplees", "pgpe", "des"),
+        (_write_std, _diagonal_part, lambda st: _spread(st.std)),
+    ),
+    "iamalgamfull": (
+        _write_iamalgam,
+        _any_part,
+        lambda st: jnp.sqrt(jnp.mean(jnp.diagonal(st.C)) + st.std**2),
+    ),
+    "iamalgamunivariate": (
+        _write_iamalgam_diag,
+        _diagonal_part,
+        lambda st: _spread(st.std + jnp.sqrt(st.C)),
+    ),
+}
+"""The evolution strategies that take a shape (ADR 0018).
+
+Per registry name: what writes the shape fields at a given RMS width, which
+parts it can hold, and the RMS width its ``_ask`` samples at.
+"""
+
+
+def _shape_writer(full_write: Callable, name: str) -> Callable:
+    """``full``, then the sender's shape at the same RMS width.
+
+    On a jump with a part that the receiver can hold, its shape fields are
+    replaced, also when it returns with a shape of its own. The RMS width
+    per coordinate is then sigma, or the receiver's own when the bundle has
+    no sigma. Otherwise the ``full`` write stands.
+    """
+    fields_of, holds, width_of = SHAPE_WRITERS[name]
+
+    def write(bundle, opt_state, key, s0):
+        del key, s0
+        written = full_write(bundle, opt_state)
+        width = jnp.where(
+            warm_sigma_present(bundle), bundle.sigma, width_of(opt_state)
+        )
+        fields = fields_of(bundle.shape, written, width)
+        use = jnp.asarray(bundle.moves_iterate) & holds(bundle.shape)
+        for value in fields.values():
+            use = use & jnp.all(jnp.isfinite(value))
+        return written.replace(
+            **{
+                name: _where(
+                    use,
+                    jnp.broadcast_to(value, jnp.shape(getattr(written, name))),
+                    jnp.asarray(getattr(written, name)),
+                )
+                for name, value in fields.items()
+            }
+        )
+
+    return write
+
+
 #                                                                  Registry
 # =============================================================================
 
@@ -1052,6 +1263,7 @@ WARM_WRITERS: dict[str, str] = {
     "shade": "population",
     "pso": "population_best",
     **dict.fromkeys(("mr15ga", "samrga", "gesmrga"), "parents"),
+    **dict.fromkeys(SHAPE_WRITERS, "shape"),
     "turbo": "turbo",
     "rbftrustregion": "rbftrustregion",
 }
@@ -1108,7 +1320,11 @@ def build_warm_write_fn(
     elif kind == "rmsprop":
         writer = _rmsprop_writer(full_write, learning_rate)
     elif kind == "rprop":
-        writer = _rprop_writer(full_write)
+        writer = _rprop_writer(
+            full_write,
+            hyperparameters.get("min_step_size", 1e-6),
+            hyperparameters.get("max_step_size", 50.0),
+        )
     elif kind == "lars":
         # LARS applies its learning rate before its momentum trace, so
         # the trace is the step itself. The ``full`` writer multiplies
@@ -1123,6 +1339,8 @@ def build_warm_write_fn(
         writer = _nonlinearcg_writer(
             full_write, hyperparameters.get("method", "polak_ribiere")
         )
+    elif kind == "shape":
+        writer = _shape_writer(full_write, name)
     elif kind == "parents":
         writer = _parents_writer(full_write)
     elif kind == "trustconstr":
