@@ -393,6 +393,22 @@ class TestReaders:
                 )
                 assert bool(got.has_diagonal) == learned
 
+    @pytest.mark.parametrize("name", ["snes", "simplees", "pgpe", "des"])
+    def test_widths_survive_a_round_trip(self, problem, name):
+        """What one sends, a fresh copy of it takes back exactly."""
+        _, parts = _built(problem, name)
+        rate, _ = parts.switch_ports.shape_rates
+        widths = 0.2 * jnp.geomspace(0.1, 10.0, DIM)
+        for _path, write, state in _states(problem, name):
+            sender = state.replace(
+                std=widths, generation_counter=int(np.ceil(1.0 / rate))
+            )
+            shape = parts.switch_ports.read_bundle_shape(sender, NAN)
+            got = write(_bundle(shape=shape), state, jr.key(1), S0)
+            np.testing.assert_allclose(
+                got.std / got.std[0], widths / widths[0], rtol=1e-4
+            )
+
     def test_lbfgs_reads_a_separable_valley_exactly(self):
         A = jnp.diag(jnp.geomspace(1.0, 100.0, DIM))
         parts, state, x = _lbfgs(A, jnp.ones(DIM), 5)

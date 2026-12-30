@@ -2176,6 +2176,8 @@ _FAMILY_DEFAULTS: dict[str, TransferSpec] = {
 TRANSFER_OVERRIDES: dict[str, TransferSpec] = {
     # Reads its own step length exactly; receives one exactly. The only
     # optimizer whose scale field is natively a length.
+    # No shape: its step sizes follow the signs of the gradient, which
+    # carry no curvature (ADR 0012, update; ``tests/test_shape_slope.py``).
     "rprop": TransferSpec(FAMILY_GRADIENT, "rprop", "rprop"),
     # Adam-style moments, read bias-corrected so the scale matches the
     # step actually taken (``make_read_sigma_adam``). Each is held to
@@ -2267,6 +2269,11 @@ TRANSFER_OVERRIDES: dict[str, TransferSpec] = {
     "xnes": _shaped_es("btb", ("lr_B",), ("lr_B",)),
     "snes": _shaped_es("std_diag", ("lr_std_init",), ()),
     "simplees": _shaped_es("std_diag", ("c_std",), ()),
+    # DES averages its widths towards the sampled ones at ``lr_std``.
+    # PGPE multiplies them: with its rank weights normalised as SNES's,
+    # one update replaces ``std_lr`` of the variance (ADR 0012, update).
+    "des": _shaped_es("std_diag", ("lr_std",), ()),
+    "pgpe": _shaped_es("std_diag", ("std_lr",), ()),
     "iamalgamfull": _shaped_es("iamalgam", ("eta_std",), ("eta_std",)),
     "iamalgamunivariate": _shaped_es("iamalgam_diag", ("eta_std",), ()),
 }

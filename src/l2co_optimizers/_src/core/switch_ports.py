@@ -210,7 +210,7 @@ def _read_btb(opt_state: PyTree) -> Shape:
 
 
 def _read_std_diag(opt_state: PyTree) -> Shape:
-    """SNES, SimpleES: one ``std`` per coordinate."""
+    """SNES, SimpleES, PGPE, DES: one ``std`` per coordinate."""
     num_dims = jnp.asarray(opt_state.mean).shape[0]
     return _from_widths(_std(opt_state, num_dims))
 

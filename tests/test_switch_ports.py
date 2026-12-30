@@ -65,6 +65,8 @@ SHAPED = {
     "xnes": (("lr_B",), ("lr_B",)),
     "snes": (("lr_std_init",), ()),
     "simplees": (("c_std",), ()),
+    "des": (("lr_std",), ()),
+    "pgpe": (("std_lr",), ()),
     "iamalgamfull": (("eta_std",), ("eta_std",)),
     "iamalgamunivariate": (("eta_std",), ()),
 }
@@ -392,6 +394,8 @@ _DISTORTED = {
     "xnes": {"B": jnp.diag(jnp.sqrt(_STRETCH))},
     "snes": {"std": 0.5 * jnp.sqrt(_STRETCH)},
     "simplees": {"std": 0.5 * jnp.sqrt(_STRETCH)},
+    "des": {"std": 0.5 * jnp.sqrt(_STRETCH)},
+    "pgpe": {"std": 0.5 * jnp.sqrt(_STRETCH)},
     "iamalgamfull": {"C": jnp.diag(_STRETCH)},
     "iamalgamunivariate": {"C": _STRETCH},
     "crfmnes": {"D": jnp.sqrt(_STRETCH)},
@@ -405,7 +409,7 @@ _COLLAPSED = float(jnp.sqrt(jnp.finfo(jnp.asarray(1.0).dtype).tiny)) * 1e-3
 def _at_step_size(name, factor):
     """The ``_DISTORTED`` state of ``name`` at ``factor`` times its step.
 
-    Where the step size is the shape (SNES, SimpleES) the stretched
+    Where the step size is the shape (SNES and its like) the stretched
     widths are scaled. iAMaLGaM adds its ``std`` to the shape instead
     of multiplying it, so its shape is emptied and ``std`` alone
     collapses.
