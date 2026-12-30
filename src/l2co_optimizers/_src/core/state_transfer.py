@@ -122,7 +122,8 @@ __all__ = [
     "TransferBundle",
     "TransferSpec",
     "build_transfer_fns",
-    "WARM_SIGMA_RANGE",
+    "WARM_SIGMA_LOWER",
+    "WARM_SIGMA_UPPER",
     "build_warm_start_reader",
     "clamp_warm_sigma",
     "read_warm_start_absent",
@@ -1664,14 +1665,18 @@ def build_warm_start_reader(
 #                                                     The warm transfer state
 # =============================================================================
 
-WARM_SIGMA_RANGE = 100.0
-"""How far a ``warm`` sigma may lie from the receiver's init scale ``s0``.
+WARM_SIGMA_LOWER = 1e-6
+"""The smallest ``warm`` sigma, relative to the receiver's init scale ``s0``.
 
-A usable sigma is clamped to ``[s0 / WARM_SIGMA_RANGE, s0 *
-WARM_SIGMA_RANGE]`` (ADR 0016). The floor stops a collapsed sigma, such
-as ``1e-32`` from a converged L-BFGS, from stalling the receiver; the
-ceiling stops a diverged sender's sigma.
+A usable sigma is clamped to ``[WARM_SIGMA_LOWER * s0, WARM_SIGMA_UPPER *
+s0]`` (ADR 0016). The floor stops a collapsed sigma, such as ``1e-32``
+from a converged L-BFGS, from stalling the receiver. It is low, because a
+search that converges has a small sigma for a good reason: a floor of
+``0.01 * s0`` changed the width of up to two in three snapshots.
 """
+
+WARM_SIGMA_UPPER = 100.0
+"""The largest ``warm`` sigma, relative to ``s0``: a diverged sender's."""
 
 
 def _tree_vdot(a: PyTree, b: PyTree) -> Array:
@@ -1841,7 +1846,9 @@ def warm_sigma_present(bundle: TransferBundle) -> Array:
 
 
 def clamp_warm_sigma(sigma: Array, s0: Array) -> tuple[Array, Array]:
-    """Clamp a ``warm`` sigma into ``[s0 / 100, 100 * s0]``.
+    """Clamp a ``warm`` sigma into ``[1e-6 * s0, 100 * s0]``.
+
+    The limits are :data:`WARM_SIGMA_LOWER` and :data:`WARM_SIGMA_UPPER`.
 
     Parameters
     ----------
@@ -1861,7 +1868,7 @@ def clamp_warm_sigma(sigma: Array, s0: Array) -> tuple[Array, Array]:
     s0 = jnp.asarray(s0, dtype=float)
     usable = jnp.isfinite(sigma) & (sigma > 0.0)
     s0_ok = jnp.isfinite(s0) & (s0 > 0.0)
-    clamped = jnp.clip(sigma, s0 / WARM_SIGMA_RANGE, s0 * WARM_SIGMA_RANGE)
+    clamped = jnp.clip(sigma, s0 * WARM_SIGMA_LOWER, s0 * WARM_SIGMA_UPPER)
     clamped = jnp.where(s0_ok, clamped, sigma)
     return jnp.where(usable, clamped, 0.0), usable
 

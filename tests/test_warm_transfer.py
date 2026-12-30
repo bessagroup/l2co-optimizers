@@ -145,7 +145,7 @@ REJECTED = {
     ),
     "sigma_tiny": (
         {"sigma": jnp.asarray(1e-32)},
-        {"sigma": jnp.asarray(S0 / 100.0)},
+        {"sigma": jnp.asarray(S0 * 1e-6)},
     ),
     "sigma_huge": (
         {"sigma": jnp.asarray(1e10)},
@@ -353,7 +353,8 @@ class TestSanitize:
         ("sigma", "expected"),
         [
             (0.2, 0.2),
-            (1e-32, S0 / 100),
+            (1e-32, S0 * 1e-6),
+            (S0 * 1e-4, S0 * 1e-4),
             (1e10, S0 * 100),
             (0.0, 0.0),
             (-1.0, 0.0),
@@ -572,6 +573,57 @@ class TestContract:
             (params, state, jr.key(2)), sample
         )
         assert bool(jnp.all(jnp.isfinite(params))), name
+
+    @pytest.mark.parametrize("x64", [False, True])
+    @pytest.mark.parametrize("name", SWITCHABLE)
+    def test_the_smallest_sigma_stays_finite(self, name, x64):
+        """A collapsed sender with a steep gradient, in both precisions.
+
+        The writers divide by sigma, or square it: the Adam seed, ``h0``,
+        the first line-search length, a covariance.
+        """
+        with jax.enable_x64(x64):
+            toy = sphere_problem(DIM)
+            steep = 1e6
+            nan = jnp.full(DIM, jnp.nan)
+            base = _bundle(
+                sigma=jnp.asarray(1e-32),
+                f=steep * _bundle().f,
+                g_best=steep * _bundle().g_best,
+                archive_f=steep * _bundle().archive_f,
+                archive_g=steep * _bundle().archive_g,
+                last_grad_change=steep * _bundle().last_grad_change,
+            )
+            no_pair = _bundle(
+                sigma=jnp.asarray(1e-32),
+                f=base.f,
+                g_best=base.g_best,
+                archive_f=base.archive_f,
+                archive_g=jnp.full((K, DIM), jnp.nan),
+                last_step=nan,
+                last_grad_change=nan,
+            )
+            # Without archive losses, ``h0`` is sigma over the gradient.
+            no_archive = _bundle(
+                k=0,
+                sigma=jnp.asarray(1e-32),
+                f=base.f,
+                g_best=base.g_best,
+                last_step=nan,
+                last_grad_change=nan,
+            )
+            for bundle in (base, no_pair, no_archive):
+                for path, write, before in _states(toy, name):
+                    after = write(bundle, before, jr.key(1), S0)
+                    _assert_finite_where_it_was(before, after, path)
+                    if path == "parts":
+                        continue
+                    popsize = _built(toy, name)[0].popsize
+                    params = jnp.broadcast_to(bundle.x, (popsize, DIM))
+                    (params, _, _), _ = _built(toy, name)[0].step_fn(
+                        (params, after, jr.key(2)), {}
+                    )
+                    assert bool(jnp.all(jnp.isfinite(params))), path
 
 
 #                                                   Class-specific writers

@@ -156,4 +156,6 @@ The optimizer half of the `warm` transfer state ([ADR 0016](https://github.com/b
 
 ::: l2co_optimizers.warm_population
 
-::: l2co_optimizers.WARM_SIGMA_RANGE
+::: l2co_optimizers.WARM_SIGMA_LOWER
+
+::: l2co_optimizers.WARM_SIGMA_UPPER

@@ -58,8 +58,9 @@ absence. A writer then reads only usable values or absence.
 | archive gradient row | mixed or infinite | that row has no gradient. `x` and `f` stay |
 | `s`, `y` | non-finite, `s = 0`, `s'y <= 0` | the pair is absent |
 
-A usable sigma is clamped to `[s0 / 100, 100 * s0]` (`clamp_warm_sigma`,
-`WARM_SIGMA_RANGE`). `s0` is the receiver's init scale: what its own
+A usable sigma is clamped to `[1e-6 * s0, 100 * s0]` (`clamp_warm_sigma`,
+`WARM_SIGMA_LOWER`, `WARM_SIGMA_UPPER`; see the update on the lower limit
+below). `s0` is the receiver's init scale: what its own
 scale reader reports on a fresh state. If the reader reports nothing
 there, `s0` is the run's initial sampler scale
 (`warm_init_scale(read_fn, init_state, sampler_scale)`). The floor
@@ -147,6 +148,34 @@ These parts did not need a change:
 
 If `x` is the lowest loss handed over, the first three changes give the
 same values as before.
+
+## Update 2026-12-30: the lower limit on sigma is `1e-6 * s0`
+
+The lower limit was `s0 / 100`. A search that converges has a small width
+for a good reason, and this limit made it wide again. The round trip of
+vault card #366 writes an optimizer's state to the bundle and reads it
+into a fresh copy of the same optimizer. At `d = 10` the limit was active
+in 35 % of the snapshots of CR-FM-NES, 69 % of MR15-GA, 47 % of Rprop and
+77 % of L-BFGS. There the new width was 4 to 277 times the old one.
+Without the limit it was 1.0 to 1.4 times the old one.
+
+The limit still exists, because a converged L-BFGS can report a sigma
+such as `1e-32`, and the receiver then does not move. `1e-6 * s0` is
+above the rounding error of a `float64` point. In `float32` a step of
+that size is close to the rounding error of a point of size 1.
+
+`WARM_SIGMA_RANGE` set both limits. `WARM_SIGMA_LOWER` and
+`WARM_SIGMA_UPPER` replace it. Each is a factor of `s0`. No sibling
+package used the old name.
+
+The writers that divide by sigma stay finite at the new limit, in
+`float32` too (`test_the_smallest_sigma_stays_finite`).
+
+Risk: a sender that stalled in a bad region now hands over a very narrow
+search, and the receiver can fail to leave that region. The clearest case
+is L-BFGS to CR-FM-NES or MR15-GA. A round trip cannot show this, because
+its sender and receiver are the same optimizer. If it occurs, a limit that
+depends on the sender is the alternative: keep `s0 / 100` after L-BFGS.
 
 ## Consequences
 

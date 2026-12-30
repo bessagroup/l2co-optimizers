@@ -164,7 +164,8 @@ def test_all_symbols_are_importable():
         ("WarmStartReadFunction", "l2co_optimizers._src.core.typing"),
         ("write_first_step", "l2co_optimizers._src.lbfgs"),
         # The warm transfer state (ADR 0016)
-        ("WARM_SIGMA_RANGE", "l2co_optimizers._src.core.state_transfer"),
+        ("WARM_SIGMA_LOWER", "l2co_optimizers._src.core.state_transfer"),
+        ("WARM_SIGMA_UPPER", "l2co_optimizers._src.core.state_transfer"),
         ("clamp_warm_sigma", "l2co_optimizers._src.core.state_transfer"),
         (
             "sanitize_warm_bundle",
