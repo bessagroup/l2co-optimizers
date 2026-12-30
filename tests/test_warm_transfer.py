@@ -483,7 +483,8 @@ class TestMean:
         for path, write, state in _states(problem, name):
             without = write(_bundle(), state, jr.key(5), S0)
             got = write(_bundle(mean=MEAN), state, jr.key(5), S0)
-            if hasattr(state, "mean"):
+            # Random search holds an array, and an array has a method `mean`.
+            if hasattr(state, "mean") and not callable(state.mean):
                 np.testing.assert_allclose(without.mean, _bundle().x)
                 np.testing.assert_allclose(got.mean, MEAN)
                 got = got.replace(mean=without.mean)
