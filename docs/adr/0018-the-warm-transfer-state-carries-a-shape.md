@@ -102,8 +102,28 @@ no `warm` writer reads it.
 
 ## Not done
 
-- `pgpe`, `des`, `rprop`, `bfgs` and `dfp` take a shape and send none. ADR
-  0012's curvature record for the other gradient optimizers is not built.
+- `rprop`, `bfgs` and `dfp` take a shape and send none. ADR 0012's curvature
+  record for the gradient optimizers is not built. The step sizes of Rprop are
+  not a shape: they do not follow the curvature (ADR 0012, "Update
+  2026-12-30").
 - `lmmaes`, `rmes` and `neldermead` are receivers in ADR 0012, but not here.
 - L-BFGS and the Adam family take no shape, for the reasons in ADR 0012.
 - Nobody measured whether the shape improves the final loss of a run.
+
+## Update 2026-12-30: PGPE and DES send their widths
+
+Box card #382 found the rates of both (`std_lr` and `lr_std`, ADR 0012). They
+now have the reader of SNES and SimpleES, and their shape counts from 10
+updates with the default rate.
+
+Round trip at d = 10, as the median over 10 seeds, 3 functions and 4 moments
+of a run. The loss is 0 when the field comes back and 1 when it is lost.
+
+| Optimizer | Loss of the profile before | after |
+|---|---|---|
+| des | 1.00 | 0.00 |
+| pgpe | 1.00 | 0.00 |
+| rprop | 1.00 | 1.00 (no shape, ADR 0012) |
+
+After only 5 updates the loss stays 1.00, because the evidence is too small.
+Every number of a `full` switch is the same as before.
