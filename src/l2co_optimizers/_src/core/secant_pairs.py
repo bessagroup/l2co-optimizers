@@ -71,7 +71,7 @@ PAIR_STEP_MIN = 1e-8
 
 #: Pairs a fitted diagonal needs, and the largest relative residual
 #: ``|Y - S diag(h)| / |Y|`` it may leave. ADR 0012 planned 0.5, which let
-#: a wrong diagonal through on a rotated function (ADR 0017).
+#: a wrong diagonal through on a rotated function (ADR 0018).
 DIAGONAL_MIN_PAIRS = 3
 DIAGONAL_MAX_RESIDUAL = 0.25
 
@@ -241,7 +241,7 @@ def inverse_update(
 def shape_from_pairs(
     s: Float[Array, "m d"], y: Float[Array, "m d"], x: Float[Array, " d"]
 ) -> Shape:
-    """The search shape that step pairs describe (ADR 0012, ADR 0017).
+    """The search shape that step pairs describe (ADR 0012, ADR 0018).
 
     The diagonal is fitted per coordinate, ``h_j = sum_i s_ij y_ij /
     sum_i s_ij²``. It counts as measured with at least three pairs, every

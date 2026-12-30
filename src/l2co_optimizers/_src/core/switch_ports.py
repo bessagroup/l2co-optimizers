@@ -502,7 +502,7 @@ class SwitchPorts(eqx.Module):
         :attr:`shape_rates` is.
     read_bundle_shape : Callable
         ``read_bundle_shape(opt_state, x) -> Shape``, the shape a
-        ``warm`` switch carries (ADR 0017): :attr:`read_shape` without
+        ``warm`` switch carries (ADR 0018): :attr:`read_shape` without
         the parts that have too little evidence. An optimizer without a
         shape reader reports a neutral shape (:func:`read_shape_absent`),
         so a switching loop can call it for every sender.

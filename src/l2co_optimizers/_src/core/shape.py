@@ -3,7 +3,7 @@
 A shape says how much wider a search is along some directions than along
 others, with the overall size removed. This module holds the layout
 (:class:`Shape`) and what a ``warm`` switch needs to hand one over (ADR
-0017): the matrix it stands for, the checks, and the evidence gate. The
+0018): the matrix it stands for, the checks, and the evidence gate. The
 readers per optimizer are in :mod:`switch_ports`, the reader for step
 pairs in :mod:`secant_pairs`, and the writers in ``_src/warm_transfer.py``.
 
@@ -253,7 +253,7 @@ def gate_shape(
 
 
 def sanitize_shape(shape: Shape) -> Shape:
-    """Replace every unusable part of a shape by absence (ADR 0017).
+    """Replace every unusable part of a shape by absence (ADR 0018).
 
     * The diagonal needs every entry finite and positive. If a diagonal
       that is flagged present fails this, the directions go too, because

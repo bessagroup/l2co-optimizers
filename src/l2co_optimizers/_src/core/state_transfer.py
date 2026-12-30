@@ -290,7 +290,7 @@ class TransferBundle(eqx.Module):
         wide and which are narrow, over the raveled ``x``, without a size
         (ADR 0012). Neutral when absent, which is the default: all ones,
         with no part present. Only the ``warm`` writers read it (ADR
-        0017).
+        0018).
     """
 
     x: PyTree
@@ -315,9 +315,9 @@ class TransferBundle(eqx.Module):
 
         ``mean`` is NaN and ``diag_scale`` ones (ADR 0015). ``g_best``,
         ``last_step`` and ``last_grad_change`` are NaN, and the archive
-        has no rows (ADR 0016). ``shape`` is neutral (ADR 0017). A caller that knows nothing about these
-        fields builds a bundle as before and gets them in the structure
-        of ``x``, so every branch of a ``lax.switch`` agrees on layout.
+        has no rows (ADR 0016). ``shape`` is neutral (ADR 0018). A
+        caller that knows nothing about these fields builds a bundle as
+        before and gets them in the structure of ``x``, so every branch of a ``lax.switch`` agrees on layout.
         """
         if self.mean is None or self.diag_scale is None:
             absent_mean, absent_diag = read_warm_start_absent(None, self.x)
@@ -1881,7 +1881,7 @@ def sanitize_warm_bundle(bundle: TransferBundle, s0: Array) -> TransferBundle:
     * the secant pair, unless finite with ``s != 0`` and ``s'y > 0``:
       all NaN.
     * a part of the shape that is not finite, or not positive:
-      :func:`~l2co_optimizers._src.core.shape.sanitize_shape` (ADR 0017).
+      :func:`~l2co_optimizers._src.core.shape.sanitize_shape` (ADR 0018).
 
     Parameters
     ----------
@@ -1967,7 +1967,7 @@ def warm_inverse_curvature(
     metric : Array or None, optional
         A symmetric positive definite matrix ``M`` with a mean diagonal
         of 1. The first inverse Hessian is then ``h0 M`` instead of ``h0
-        I`` (ADR 0017), and ``h0`` is measured for it: ``M y`` replaces
+        I`` (ADR 0018), and ``h0`` is measured for it: ``M y`` replaces
         ``y`` in ``y'y`` and ``M g_best`` replaces ``g_best``.
 
     Returns
