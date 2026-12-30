@@ -21,9 +21,15 @@ class-specific writer that uses the new slots:
   ``x`` and the trust region's size from sigma.
 * the Adam family and RMSprop: moments from ``g_best`` and sigma; Rprop:
   its first step's sign from ``g_best``.
+* the mutation GAs (MR15, SAMR, GESMR): the parents from the archive,
+  each with its own loss (ADR 0017).
 * the quasi-Newton receivers (``bfgs``, ``dfp``, ``lbfgs``, ``ipopt``,
-  ``trustconstr``): the secant pair, the size of the first inverse
-  Hessian and the first step.
+  ``trustconstr``): step pairs from the archive's gradients and the
+  secant pair (ADR 0017), the size of the first inverse Hessian and the
+  first step.
+* ``bfgs``, ``dfp`` and ``nonlinearcg``: the first length their line
+  search tries, from sigma (ADR 0017). ``nonlinearcg`` also gets its
+  previous direction from the secant pair.
 
 A gradient receiver without one of these resets its momentum and
 previous-gradient fields when the iterate moves. Every writer gates the
@@ -52,14 +58,19 @@ from jax.flatten_util import ravel_pytree
 from jaxtyping import Array, PRNGKeyArray, PyTree
 
 # Local
+from l2co_optimizers._src.core.secant_pairs import (
+    inverse_update,
+    warm_secant_pairs,
+    with_newest_pair,
+)
 from l2co_optimizers._src.core.state_transfer import (
     ADAM_STYLE,
     FAMILY_GRADIENT,
     TransferBundle,
-    _by_row,
     _flat,
     _rms,
     build_transfer_fns,
+    flat_rows,
     make_write_gradient,
     sanitize_warm_bundle,
     warm_archive_rows,
@@ -433,47 +444,70 @@ def _first_step_length(bundle: TransferBundle) -> tuple[Array, Array]:
 
 
 def _lbfgs_writer() -> Callable:
-    """The secant pair and the first step for optax's L-BFGS.
+    """The curvature memory and the first step for optax's L-BFGS.
 
-    Optax's L-BFGS forms each pair on its next update, from the point and
-    gradient it stored on the last one. Storing ``x - s`` and
-    ``g_best - y`` with ``count = 1`` makes the first update after the
-    switch, at ``x`` with gradient about ``g_best``, store about
-    ``(s, y)`` and scale its preconditioner by ``s'y / y'y``. That needs
-    ``g_best``. Without a usable pair the first step's length is set
-    instead, through the ``scale_by_first_step`` stage (ADR 0015):
-    sigma, else ``h0 * rms(g_best)``. On a jump the memory is cleared
-    first, so no pair from another place survives. ``lbfgs`` with
-    ``popsize`` m > 1 holds one state per member; each gets the same
-    write.
+    The pairs are those of :func:`~l2co_optimizers._src.core.secant_pairs.
+    warm_secant_pairs`: from the archive, with the bundle's own pair as the
+    newest (ADR 0017). Optax's L-BFGS forms each pair on its next update,
+    from the point and gradient it stored on the last one. With ``n``
+    pairs, the older ``n - 1`` enter the memory in order, and ``x - s``
+    and ``g_best - y`` of the newest are stored with ``count = n``. The
+    first update after the switch, at ``x`` with gradient about
+    ``g_best``, then stores about ``(s, y)`` in the next row and scales its
+    preconditioner by ``s'y / y'y``. That needs ``g_best``.
+
+    Without a usable pair the first step's length is set instead, through
+    the ``scale_by_first_step`` stage (ADR 0015): sigma, else ``h0 *
+    rms(g_best)``. On a jump the memory is cleared first, so no pair from
+    another place survives. ``lbfgs`` with ``popsize`` m > 1 holds one
+    state per member; each gets the same write.
     """
 
     def single(bundle: TransferBundle, opt_state: PyTree) -> PyTree:
         jumping = jnp.asarray(bundle.moves_iterate)
-        use_pair = (
-            jumping & warm_gradient_present(bundle) & warm_pair_present(bundle)
-        )
-        x_prev = jax.tree.map(jnp.subtract, bundle.x, bundle.last_step)
-        g_prev = jax.tree.map(
-            jnp.subtract, bundle.g_best, bundle.last_grad_change
-        )
+        weights = _find_fields(opt_state, "weights_memory")[0]
+        rows = weights.shape[0]
+        s, y, n = warm_secant_pairs(bundle, rows)
+        use_pairs = jumping & warm_gradient_present(bundle) & (n > 0)
+        newest = jnp.maximum(n - 1, 0)
+        x_prev = _flat(bundle.x) - s[newest]
+        g_prev = _flat(bundle.g_best) - y[newest]
+        older = jnp.arange(rows) < newest
+        inner = jnp.where(older, jnp.sum(s * y, axis=1), 1.0)
+        _, unravel = ravel_pytree(bundle.x)
 
         def zero(value):
             return _where(jumping, jax.tree.map(jnp.zeros_like, value), value)
 
         def count(value):
             value = jnp.asarray(value)
-            new = jnp.where(use_pair, 1, jnp.where(jumping, 0, value))
+            new = jnp.where(use_pairs, n, jnp.where(jumping, 0, value))
             return new.astype(value.dtype)
 
-        def params(value):
-            return _where(use_pair, _like(x_prev, value), zero(value))
+        def stored(flat):
+            return lambda value: _where(
+                use_pairs, _like(unravel(flat), value), zero(value)
+            )
 
-        def updates(value):
-            return _where(use_pair, _like(g_prev, value), zero(value))
+        def memory(pairs):
+            tree = jax.vmap(unravel)(jnp.where(older[:, None], pairs, 0.0))
+
+            def write_rows(value):
+                new = jax.tree.map(
+                    lambda new, old: jnp.reshape(new, jnp.shape(old)),
+                    tree,
+                    value,
+                )
+                return _where(use_pairs, new, zero(value))
+
+            return write_rows
+
+        def weight(value):
+            new = jnp.where(older, 1.0 / inner, 0.0)
+            return _where(use_pairs, new, zero(value))
 
         length, length_ok = _first_step_length(bundle)
-        first = jumping & ~use_pair & length_ok
+        first = jumping & ~use_pairs & length_ok
 
         def first_step(value):
             new = jax.tree.map(lambda leaf: jnp.full_like(leaf, length), value)
@@ -483,11 +517,11 @@ def _lbfgs_writer() -> Callable:
             opt_state,
             {
                 "count": count,
-                "params": params,
-                "updates": updates,
-                "diff_params_memory": zero,
-                "diff_updates_memory": zero,
-                "weights_memory": zero,
+                "params": stored(x_prev),
+                "updates": stored(g_prev),
+                "diff_params_memory": memory(s),
+                "diff_updates_memory": memory(y),
+                "weights_memory": weight,
             },
             within=("diff_params_memory",),
         )
@@ -509,14 +543,6 @@ def _lbfgs_writer() -> Callable:
     return write
 
 
-def _bfgs_inverse(H: Array, s: Array, y: Array) -> Array:
-    """The BFGS update of an inverse Hessian ``H`` with the pair ``(s, y)``."""
-    rho = 1.0 / jnp.dot(s, y)
-    eye = jnp.eye(H.shape[0], dtype=H.dtype)
-    left = eye - rho * jnp.outer(s, y)
-    return left @ H @ left.T + rho * jnp.outer(s, s)
-
-
 def _dfp_inverse(H: Array, s: Array, y: Array) -> Array:
     """The DFP update of an inverse Hessian ``H`` with the pair ``(s, y)``."""
     Hy = H @ y
@@ -527,24 +553,15 @@ def _dfp_inverse(H: Array, s: Array, y: Array) -> Array:
     )
 
 
-def bfgs_direct(B: Array, s: Array, y: Array) -> Array:
-    """The BFGS update of a Hessian ``B`` with the pair ``(s, y)``."""
-    Bs = B @ s
-    return (
-        B
-        + jnp.outer(y, y) / jnp.dot(s, y)
-        - jnp.outer(Bs, Bs) / jnp.dot(s, Bs)
-    )
-
-
 def warm_inverse_hessian(
     bundle: TransferBundle, num_dims: int, update: str = "bfgs"
 ) -> tuple[Array, Array]:
     """A quasi-Newton receiver's first inverse Hessian, from the bundle.
 
     ``h0 * I`` (:func:`~l2co_optimizers._src.core.state_transfer.
-    warm_inverse_curvature`), then one update with the secant pair when
-    it is usable.
+    warm_inverse_curvature`), then one update with each pair of
+    :func:`~l2co_optimizers._src.core.secant_pairs.warm_secant_pairs`,
+    oldest first (ADR 0017). An update that is not finite is skipped.
 
     Parameters
     ----------
@@ -560,20 +577,123 @@ def warm_inverse_hessian(
     tuple[Array, Array]
         ``(H, usable)``.
     """
-    h0, h_ok = warm_inverse_curvature(bundle)
-    H = h0 * jnp.eye(num_dims)
-    s, y = _flat(bundle.last_step), _flat(bundle.last_grad_change)
-    pair_ok = warm_pair_present(bundle)
-    safe_s = jnp.where(pair_ok, s, 1.0)
-    safe_y = jnp.where(pair_ok, y, 1.0)
-    step = _dfp_inverse if update == "dfp" else _bfgs_inverse
-    updated = step(H, safe_s, safe_y)
-    H = jnp.where(pair_ok & jnp.all(jnp.isfinite(updated)), updated, H)
+    h0, h_ok = warm_inverse_curvature(with_newest_pair(bundle))
+    # Every neighboring pair of rows, and the bundle's own pair.
+    limit = max(bundle.archive_f.shape[0], 1)
+    s, y, count = warm_secant_pairs(bundle, limit)
+    step = _dfp_inverse if update == "dfp" else inverse_update
+
+    def one(H, pair):
+        use, s_i, y_i = pair
+        new = step(H, jnp.where(use, s_i, 1.0), jnp.where(use, y_i, 1.0))
+        return jnp.where(use & jnp.all(jnp.isfinite(new)), new, H), None
+
+    H, _ = jax.lax.scan(
+        one, h0 * jnp.eye(num_dims), (jnp.arange(limit) < count, s, y)
+    )
     return H, h_ok
 
 
+def _write_first_length(
+    solver_state: PyTree, length: Callable, use: Array
+) -> PyTree:
+    """Set the step length a backtracking search tries first.
+
+    ``length`` maps the solver's own first length to the new one.
+
+    Only a search that has not started, and whose state holds a
+    ``step_size`` (:class:`~l2co_optimizers._src.optimistix_implementations.
+    RecordingSearch`), takes it. The strong-Wolfe search of ``bfgs``
+    computes its own first length and has no such field.
+    """
+    inner = getattr(solver_state.search_state, "inner", None)
+    stored = getattr(inner, "step_size", None)
+    if stored is None:
+        return solver_state
+    length = length(stored)
+    use = use & solver_state.first_step & jnp.isfinite(length) & (length > 0)
+    return eqx.tree_at(
+        lambda s: s.search_state.inner.step_size,
+        solver_state,
+        jnp.where(use, length, stored).astype(stored.dtype),
+    )
+
+
+def _nonlinearcg_writer(full_write: Callable, method: str) -> Callable:
+    """The previous direction and the first length for ``nonlinearcg``.
+
+    Nonlinear conjugate gradients mixes its previous direction into the
+    next one. The bundle holds the last step ``s``, which is that
+    direction times a step length. An exact line search takes the length
+    ``s'y / |g_prev|²``, with ``g_prev = g_best - y``, so the direction is
+    ``s |g_prev|² / s'y``. With it, the default Polak-Ribiere rule gives
+    the direction ``-g + (g'y / s'y) s``, whatever the true length was
+    (ADR 0017). Without a pair the stored direction stays zero, and the
+    first step is along ``-g``.
+
+    The first step then has RMS length sigma: the line search starts at
+    sigma over the size of that direction. It shortens the step when it
+    fails, and later steps start from the solver's own first length.
+    """
+    from l2co_optimizers._src.optimistix_implementations import (
+        NONLINEAR_CG_METHODS,
+    )
+
+    beta_rule = NONLINEAR_CG_METHODS[method]
+
+    def write(bundle, opt_state, key, s0):
+        del key, s0
+        opt_state = full_write(bundle, opt_state)
+        solver_state = getattr(opt_state, "solver_state", None)
+        if solver_state is None:
+            return opt_state
+        fresh = jnp.asarray(bundle.moves_iterate) & solver_state.first_step
+        gradient_ok = warm_gradient_present(bundle)
+        g = jnp.where(gradient_ok, _flat(bundle.g_best), 0.0)
+
+        pair_ok = fresh & gradient_ok & warm_pair_present(bundle)
+        s = jnp.where(pair_ok, _flat(bundle.last_step), 0.0)
+        y = jnp.where(pair_ok, _flat(bundle.last_grad_change), 0.0)
+        g_prev = jnp.where(pair_ok, g - y, 0.0)
+        curvature = jnp.where(pair_ok, jnp.dot(s, y), 1.0)
+        previous = s * jnp.dot(g_prev, g_prev) / curvature
+        pair_ok = pair_ok & jnp.all(jnp.isfinite(previous))
+        previous = jnp.where(pair_ok, previous, 0.0)
+        g_prev = jnp.where(pair_ok, g_prev, 0.0)
+
+        def stored(flat, old):
+            _, unravel = ravel_pytree(bundle.x)
+            return _where(pair_ok, _like(unravel(flat), old), old)
+
+        descent = solver_state.descent_state
+        solver_state = eqx.tree_at(
+            lambda st: (st.descent_state.y_diff, st.descent_state.grad),
+            solver_state,
+            (stored(previous, descent.y_diff), stored(g_prev, descent.grad)),
+        )
+
+        # The direction the solver takes first, as its own rule finds it.
+        direction = beta_rule(g, g_prev, previous) * previous - g
+        direction = jnp.where(jnp.dot(g, direction) < 0.0, direction, -g)
+        rms = _rms(direction)
+        use = (
+            jnp.asarray(bundle.moves_iterate)
+            & warm_sigma_present(bundle)
+            & gradient_ok
+            & (rms > 0.0)
+        )
+        length = bundle.sigma / jnp.where(use, rms, 1.0)
+        return eqx.tree_at(
+            lambda st: st.solver_state,
+            opt_state,
+            _write_first_length(solver_state, lambda own: length, use),
+        )
+
+    return write
+
+
 def _optimistix_writer(update: str) -> Callable:
-    """The first inverse Hessian for ``bfgs`` and ``dfp``.
+    """The first inverse Hessian and first length for ``bfgs`` and ``dfp``.
 
     The solver state keeps its estimate as an operator on the parameters
     (``f_info.hessian_inv``, or ``f_info.hessian`` when built to
@@ -583,6 +703,12 @@ def _optimistix_writer(update: str) -> Callable:
     pair is ``s = 0``, which the update skips. A Wolfe-search state that
     was seeded (:func:`~l2co_optimizers._src.optimistix_implementations.
     seed_inverse_hessian`) returns to the written matrix on a restart.
+
+    The first step is ``-H g_best``. When it is longer than sigma, the
+    backtracking search starts at the length that makes it sigma. It is
+    never made longer than the solver's own first length, because one
+    whole quasi-Newton step is the natural one (ADR 0017).
+
     Only a single-array parameter is written; a pytree parameter keeps
     the solver's own start.
     """
@@ -624,6 +750,17 @@ def _optimistix_writer(update: str) -> Callable:
             solver_state = eqx.tree_at(
                 lambda s: s.f_info, solver_state, f_info
             )
+        rms = _rms(H @ _flat(bundle.g_best))
+        use = (
+            apply
+            & warm_sigma_present(bundle)
+            & warm_gradient_present(bundle)
+            & (rms > 0.0)
+        )
+        length = bundle.sigma / jnp.where(use, rms, 1.0)
+        solver_state = _write_first_length(
+            solver_state, lambda own: jnp.minimum(own, length), use
+        )
         return eqx.tree_at(lambda s: s.solver_state, opt_state, solver_state)
 
     return write
@@ -643,15 +780,53 @@ def _module_writer(seed: Callable) -> Callable:
 # =============================================================================
 
 
-def _flat_rows(archive: PyTree, rows: int) -> Array:
-    """An archive as ``(rows, d)``: each row raveled as :func:`_flat` does."""
-    leaves = jax.tree.leaves(archive)
-    if not leaves:
-        return jnp.zeros((rows, 0))
-    return jnp.concatenate(
-        [_by_row(jnp.asarray(leaf, dtype=float), rows) for leaf in leaves],
-        axis=1,
+def _distinct_points(bundle: TransferBundle) -> tuple[Array, Array, Array]:
+    """``x`` and the archive rows, and which of them to use.
+
+    Returns ``(points, losses, valid)``. A rejected row, and a row bitwise
+    equal to an earlier valid one, is not valid. Nothing is valid when
+    the iterate does not move.
+    """
+    rows_ok = warm_archive_rows(bundle)
+    archive = flat_rows(bundle.archive_x, rows_ok.shape[0])
+    points = jnp.concatenate([_flat(bundle.x)[None], archive])
+    losses = jnp.concatenate(
+        [
+            jnp.reshape(jnp.asarray(bundle.f, dtype=float), (1,)),
+            bundle.archive_f,
+        ]
     )
+    valid = jnp.concatenate(
+        [jnp.reshape(warm_location_valid(bundle), (1,)), rows_ok]
+    )
+    n = points.shape[0]
+    same = jnp.all(points[:, None, :] == points[None, :, :], axis=-1)
+    earlier = jnp.tril(jnp.ones((n, n), dtype=bool), k=-1)
+    duplicate = jnp.any(same & earlier & valid[None, :], axis=1)
+    valid = valid & ~duplicate & jnp.asarray(bundle.moves_iterate)
+    return points, losses, valid
+
+
+def _best_points(
+    bundle: TransferBundle, popsize: int
+) -> tuple[Array, Array, Array]:
+    """The distinct points of the bundle, best first, as ``popsize`` rows.
+
+    Returns ``(rows, losses, seeded)``. A row that is not seeded holds
+    nothing useful.
+    """
+    points, losses, valid = _distinct_points(bundle)
+    # Pad to at least ``popsize`` candidates so the slice is static.
+    pad = max(popsize - points.shape[0], 0)
+    points = jnp.concatenate(
+        [points, jnp.full((pad, points.shape[1]), jnp.nan)]
+    )
+    losses = jnp.concatenate([losses, jnp.full((pad,), jnp.nan)])
+    valid = jnp.concatenate([valid, jnp.zeros((pad,), dtype=bool)])
+    order = jnp.argsort(jnp.where(valid, losses, jnp.inf), stable=True)
+    take = order[:popsize]
+    seeded = jnp.arange(popsize) < jnp.minimum(jnp.sum(valid), popsize)
+    return points[take], losses[take], seeded
 
 
 def warm_population(
@@ -693,41 +868,11 @@ def warm_population(
     bundle = sanitize_warm_bundle(bundle, s0)
     x = _flat(bundle.x)
     num_dims = x.shape[0]
-    rows_ok = warm_archive_rows(bundle)
-    k = rows_ok.shape[0]
-    archive = _flat_rows(bundle.archive_x, k)
-    candidates = jnp.concatenate([x[None], archive], axis=0)
-    fitness = jnp.concatenate(
-        [
-            jnp.reshape(jnp.asarray(bundle.f, dtype=float), (1,)),
-            bundle.archive_f,
-        ]
-    )
-    valid = jnp.concatenate(
-        [jnp.reshape(warm_location_valid(bundle), (1,)), rows_ok]
-    )
-    # Pad to at least ``popsize`` candidates so the slice below is static.
-    pad = max(popsize - candidates.shape[0], 0)
-    candidates = jnp.concatenate(
-        [candidates, jnp.full((pad, num_dims), jnp.nan)], axis=0
-    )
-    fitness = jnp.concatenate([fitness, jnp.full((pad,), jnp.nan)])
-    valid = jnp.concatenate([valid, jnp.zeros((pad,), dtype=bool)])
-
-    # Distinct rows: a row equal to an earlier valid row drops out.
-    same = jnp.all(candidates[:, None, :] == candidates[None, :, :], axis=-1)
-    n = candidates.shape[0]
-    earlier = jnp.tril(jnp.ones((n, n), dtype=bool), k=-1)
-    duplicate = jnp.any(same & earlier & valid[None, :], axis=1)
-    valid = valid & ~duplicate & jnp.asarray(bundle.moves_iterate)
-
-    order = jnp.argsort(jnp.where(valid, fitness, jnp.inf), stable=True)
-    take = order[:popsize]
-    seeded = jnp.arange(popsize) < jnp.minimum(jnp.sum(valid), popsize)
+    points, losses, seeded = _best_points(bundle, popsize)
     scale, _ = _seed_scale(bundle, s0)
     fill = x[None] + scale * jr.normal(key, (popsize, num_dims))
-    rows = jnp.where(seeded[:, None], candidates[take], fill)
-    row_fitness = jnp.where(seeded, fitness[take], jnp.inf)
+    rows = jnp.where(seeded[:, None], points, fill)
+    row_fitness = jnp.where(seeded, losses, jnp.inf)
     return rows, row_fitness, seeded
 
 
@@ -786,6 +931,35 @@ def _population_writer(full_write: Callable, personal_best: bool) -> Callable:
     return write
 
 
+def _parents_writer(full_write: Callable) -> Callable:
+    """The parents of a mutation GA from the archive (ADR 0017).
+
+    MR15-GA, SAMR-GA and GESMR-GA mutate their stored population, and
+    compare each child with a stored loss. Their ``full`` writer fills
+    every row with ``x`` and ``f``. Here the distinct archive rows replace
+    those copies, best first, each with its own loss. The copies of ``x``
+    stay where the archive has no more rows, so an empty archive gives
+    the ``full`` write. The mutation scale is the one ``full`` wrote.
+    """
+
+    def write(bundle, opt_state, key, s0):
+        del key, s0
+        opt_state = full_write(bundle, opt_state)
+        population = getattr(opt_state, "population", None)
+        fitness = getattr(opt_state, "fitness", None)
+        if population is None or fitness is None:
+            return opt_state
+        rows, losses, seeded = _best_points(bundle, population.shape[0])
+        return opt_state.replace(
+            population=jnp.where(seeded[:, None], rows, population).astype(
+                population.dtype
+            ),
+            fitness=jnp.where(seeded, losses, fitness).astype(fitness.dtype),
+        )
+
+    return write
+
+
 def _trust_region_writer(
     full_write: Callable, size_field: str, size_min: float, size_max: float
 ) -> Callable:
@@ -810,29 +984,11 @@ def _trust_region_writer(
         jumping = jnp.asarray(bundle.moves_iterate)
         capacity, num_dims = archive.shape
         x = _flat(bundle.x)
-        rows_ok = warm_archive_rows(bundle)
-        k = rows_ok.shape[0]
-        candidates = jnp.concatenate(
-            [x[None], _flat_rows(bundle.archive_x, k)]
-        )
-        fitness = jnp.concatenate(
-            [
-                jnp.reshape(jnp.asarray(bundle.f, dtype=float), (1,)),
-                bundle.archive_f,
-            ]
-        )
-        valid = jnp.concatenate(
-            [jnp.reshape(warm_location_valid(bundle), (1,)), rows_ok]
-        )
+        candidates, fitness, valid = _distinct_points(bundle)
         n = candidates.shape[0]
-        same = jnp.all(
-            candidates[:, None, :] == candidates[None, :, :], axis=-1
-        )
-        earlier = jnp.tril(jnp.ones((n, n), dtype=bool), k=-1)
-        valid = valid & ~jnp.any(same & earlier & valid[None, :], axis=1)
         held = jnp.isfinite(opt_state.archive_fitness)
         known = jnp.all(candidates[:, None, :] == archive[None, :, :], axis=-1)
-        valid = valid & ~jnp.any(known & held[None, :], axis=1) & jumping
+        valid = valid & ~jnp.any(known & held[None, :], axis=1)
 
         order = jnp.argsort(jnp.where(valid, fitness, jnp.inf), stable=True)
         count = min(n, capacity)
@@ -891,9 +1047,11 @@ WARM_WRITERS: dict[str, str] = {
     "dfp": "dfp",
     "trustconstr": "trustconstr",
     "ipopt": "ipopt",
+    "nonlinearcg": "nonlinearcg",
     "differentialevolution": "population",
     "shade": "population",
     "pso": "population_best",
+    **dict.fromkeys(("mr15ga", "samrga", "gesmrga"), "parents"),
     "turbo": "turbo",
     "rbftrustregion": "rbftrustregion",
 }
@@ -961,6 +1119,12 @@ def build_warm_write_fn(
         writer = _lbfgs_writer()
     elif kind in ("bfgs", "dfp"):
         writer = _optimistix_writer(kind)
+    elif kind == "nonlinearcg":
+        writer = _nonlinearcg_writer(
+            full_write, hyperparameters.get("method", "polak_ribiere")
+        )
+    elif kind == "parents":
+        writer = _parents_writer(full_write)
     elif kind == "trustconstr":
         from l2co_optimizers._src.trust_constr import warm_seed
 

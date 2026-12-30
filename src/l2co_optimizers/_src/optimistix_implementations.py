@@ -191,7 +191,13 @@ class RecordingSearch(optx.AbstractSearch):
     they just evaluated, and keep it only if the step is accepted. This
     wrapper stores that loss, and the accept decision, in its own state,
     so the history can record rejected trials without evaluating the
-    loss a second time. It changes nothing about the search itself.
+    loss a second time.
+
+    It changes the search in one place. A solver accepts its starting
+    point on its first step, and :class:`optimistix.BacktrackingArmijo`
+    then returns ``step_init``. This wrapper returns the ``step_size``
+    that the search state holds instead. The two are equal unless a
+    ``warm`` switch wrote another length there (ADR 0017).
 
     Attributes
     ----------
@@ -222,6 +228,10 @@ class RecordingSearch(optx.AbstractSearch):
         step_size, accept, result, inner = self.inner.step(
             first_step, y, y_eval, f_info, f_eval_info, state.inner
         )
+        stored = getattr(state.inner, "step_size", None)
+        if stored is not None:
+            step_size = jnp.where(first_step, stored, step_size)
+            inner = eqx.tree_at(lambda s: s.step_size, inner, step_size)
         return (
             step_size,
             accept,
@@ -683,6 +693,7 @@ def _gradient_solver_update(
     bounded: tuple[float | None, float | None] | None,
     stop_fn: StopFunction | None,
     trial_gradients: bool = False,
+    warm_hyperparameters: dict[str, Any] | None = None,
 ) -> UpdateClass:
     """Wrap a gradient-based optimistix ``solver`` into an ``UpdateClass``.
 
@@ -693,14 +704,17 @@ def _gradient_solver_update(
     gradient at every evaluated point, from the search state's
     ``grad_eval``; otherwise only on accepted steps, NaN on rejected ones.
     ``name`` selects the transfer ports, which match the parts path's
-    (ADR 0011).
+    (ADR 0011). ``warm_hyperparameters`` are those its ``warm`` writer
+    reads.
     """
     if bounded is None:
         bounded = (None, None)
     transfer_read_fn, transfer_write_fn = build_transfer_fns(
         name, FAMILY_GRADIENT
     )
-    warm_write_fn = build_warm_write_fn(name, FAMILY_GRADIENT)
+    warm_write_fn = build_warm_write_fn(
+        name, FAMILY_GRADIENT, warm_hyperparameters
+    )
     switch_ports = build_switch_ports(name, FAMILY_GRADIENT)
 
     _, static = eqx.partition(model, eqx.is_inexact_array)
@@ -1211,6 +1225,7 @@ def nonlinearcg_update(
         opt_hash=opt_hash,
         bounded=bounded,
         stop_fn=stop_fn,
+        warm_hyperparameters={"method": method},
     )
 
 

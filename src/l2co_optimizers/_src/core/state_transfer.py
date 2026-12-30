@@ -1682,6 +1682,17 @@ def _by_row(leaf: Array, rows: int) -> Array:
     return jnp.reshape(leaf, (rows, per_row))
 
 
+def flat_rows(archive: PyTree, rows: int) -> Array:
+    """An archive as ``(rows, d)``: each row raveled as :func:`_flat` does."""
+    leaves = jax.tree.leaves(archive)
+    if not leaves:
+        return jnp.zeros((rows, 0))
+    return jnp.concatenate(
+        [_by_row(jnp.asarray(leaf, dtype=float), rows) for leaf in leaves],
+        axis=1,
+    )
+
+
 def _rows_finite(archive: PyTree) -> Array:
     """Per row of ``archive``: whether every entry of the row is finite."""
     rows = _archive_rows(archive)

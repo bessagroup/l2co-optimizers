@@ -56,12 +56,12 @@ from jax.tree_util import Partial
 from jaxtyping import Array, Bool, Float, Int, PyTree
 
 # Local
+from l2co_optimizers._src.core.secant_pairs import warm_secant_pairs
 from l2co_optimizers._src.core.state_transfer import (
     TransferBundle,
     _flat,
     warm_gradient_present,
     warm_inverse_curvature,
-    warm_pair_present,
 )
 from l2co_optimizers._src.core.typing import LossFunction, StopFunction
 from l2co_optimizers._src.core.update_class import UpdateClass
@@ -343,9 +343,10 @@ def warm_seed(st: PyTree, bundle: TransferBundle) -> PyTree:
     jump with a usable ``g_best`` the state takes ``x`` and ``g_best`` as
     that last point, in IPOPT's scaled units: the objective scale
     ``df`` is computed from ``g_best`` as the first evaluation computes
-    it from the gradient there. The memory then holds the secant pair
-    when it is usable, with ``sigma = df * s'y / s's``, and is otherwise
-    empty with ``sigma = df / h0``
+    it from the gradient there. The memory then holds the step pairs of
+    the bundle, oldest first (:func:`~l2co_optimizers._src.core.
+    secant_pairs.warm_secant_pairs`, ADR 0017), with ``sigma = df * s'y /
+    s's`` of the newest. Without a pair it is empty with ``sigma = df / h0``
     (:func:`~l2co_optimizers._src.core.state_transfer.warm_inverse_curvature`),
     so the first step has RMS length sigma when ``h0`` came from it.
     Without ``g_best`` the state is unchanged: the first evaluation
@@ -380,23 +381,23 @@ def warm_seed(st: PyTree, bundle: TransferBundle) -> PyTree:
         _NLP_SCALING_MIN_VALUE,
     ).astype(dtype)
 
-    pair_ok = warm_pair_present(bundle)
-    s = jnp.where(pair_ok, _flat(bundle.last_step), 0.0).astype(dtype)
-    y = df * jnp.where(pair_ok, _flat(bundle.last_grad_change), 0.0).astype(
-        dtype
-    )
+    pairs = warm_secant_pairs(bundle, st.Sm.shape[0])
+    pair_ok = pairs.count > 0
+    Sm = pairs.s.astype(dtype)
+    Ym = df * pairs.y.astype(dtype)
+    newest = jnp.maximum(pairs.count - 1, 0)
+    s, y = Sm[newest], Ym[newest]
     h0, h_ok = warm_inverse_curvature(bundle)
     pair_sigma = jnp.dot(s, y) / jnp.where(pair_ok, jnp.dot(s, s), 1.0)
     sigma = jnp.where(pair_ok, pair_sigma, jnp.where(h_ok, df / h0, 1.0))
     sigma = jnp.clip(
         sigma, _LIMITED_MEMORY_INIT_VAL_MIN, _LIMITED_MEMORY_INIT_VAL_MAX
     ).astype(st.sigma.dtype)
-    zero = jnp.zeros_like(st.Sm)
     seeded = _replace(
         st,
-        Sm=jnp.where(pair_ok, zero.at[0].set(s), zero),
-        Ym=jnp.where(pair_ok, zero.at[0].set(y), zero),
-        k=jnp.where(pair_ok, 1, 0).astype(st.k.dtype),
+        Sm=Sm,
+        Ym=Ym,
+        k=pairs.count.astype(st.k.dtype),
         sigma=sigma,
         last_x=x,
         last_g=df * g,

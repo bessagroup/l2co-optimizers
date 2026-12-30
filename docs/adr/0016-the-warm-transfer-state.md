@@ -4,6 +4,10 @@ status: accepted
 
 # The `warm` transfer state
 
+> ADR 0017 changes the writers of `lbfgs`, `bfgs`, `dfp`, `nonlinearcg`,
+> `trustconstr`, `ipopt` and the mutation GAs. The rest of this ADR
+> stands.
+
 A switch hands control from one optimizer to the next. Today the
 incoming optimizer gets the run's best point and the outgoing
 optimizer's scale `sigma`, and nothing else. That is the `full`

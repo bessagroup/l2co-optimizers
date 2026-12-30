@@ -12,7 +12,9 @@ and the last secant pair. These tests pin:
   writer on both construction paths, and one ``warm`` switch with any
   rejected value keeps its state's structure, keeps it finite and takes
   the documented fallback;
-* the **class-specific writers**: each uses its slots as ADR 0016 says.
+* the **class-specific writers**: each uses its slots as ADRs 0016 and
+  0017 say;
+* the **unread fields**: what a switch leaves alone changes no proposal.
 """
 
 #                                                                       Modules
@@ -22,6 +24,7 @@ and the last secant pair. These tests pin:
 from __future__ import annotations
 
 # Third-party
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -45,9 +48,11 @@ from l2co_optimizers import (
     warm_population,
 )
 from l2co_optimizers import optimizers as REGISTRY
+from l2co_optimizers._src.core.secant_pairs import warm_secant_pairs
 from l2co_optimizers._src.optimistix_implementations import (
     read_inverse_hessian,
 )
+from l2co_optimizers._src.scipy_stepped import _lbfgsb_layout, _slsqp_layout
 from l2co_optimizers._src.warm_transfer import (
     build_warm_write_fn,
     warm_inverse_hessian,
@@ -92,6 +97,11 @@ def _bundle(k: int = K, **overrides) -> TransferBundle:
     }
     fields.update(overrides)
     return TransferBundle(**fields)
+
+
+def _no_gradients(**overrides) -> TransferBundle:
+    """A bundle from a run without gradients: a population optimizer's."""
+    return _bundle(archive_g=jnp.full((K, DIM), jnp.nan), **overrides)
 
 
 def _mixed(value=jnp.nan):
@@ -578,30 +588,67 @@ class TestGradientWriters:
 
 
 class TestQuasiNewtonWriters:
-    def test_lbfgs_stores_the_pair_on_its_first_update(self, problem):
-        _, parts = _built(problem, "lbfgs")
-        bundle = _bundle()
+    @pytest.mark.parametrize("with_archive", [True, False])
+    def test_lbfgs_stores_the_pairs(self, problem, with_archive):
+        bundle = _bundle() if with_archive else _no_gradients()
         _, state = _write(problem, "lbfgs", bundle)
         lbfgs = state[0]
-        assert int(lbfgs.count) == 1
-        # The first update at x with gradient g_best forms (s, y).
-        diff_params = bundle.x - lbfgs.params
-        diff_updates = bundle.g_best - lbfgs.updates
-        np.testing.assert_allclose(diff_params, bundle.last_step, rtol=1e-6)
+        rows = lbfgs.weights_memory.shape[0]
+        clean = sanitize_warm_bundle(bundle, S0)
+        s, y, count = warm_secant_pairs(clean, rows)
+        n = int(count)
+        assert n == (K if with_archive else 1)
+        assert int(lbfgs.count) == n
+        # All but the newest are in the memory, oldest first.
         np.testing.assert_allclose(
-            diff_updates, bundle.last_grad_change, rtol=1e-6
+            lbfgs.diff_params_memory[: n - 1], s[:-1][: n - 1]
         )
-        assert (
-            float(jnp.max(jnp.abs(optax.tree.get(state, "first_step_scale"))))
-            == 0.0
+        assert not jnp.any(lbfgs.diff_params_memory[n - 1 :])
+        np.testing.assert_allclose(
+            lbfgs.weights_memory[: n - 1],
+            1.0 / jnp.sum(s * y, axis=1)[: n - 1],
+            rtol=1e-6,
         )
+        # The first update at x with gradient g_best forms the newest.
+        np.testing.assert_allclose(
+            bundle.x - lbfgs.params, bundle.last_step, rtol=1e-6
+        )
+        np.testing.assert_allclose(
+            bundle.g_best - lbfgs.updates, bundle.last_grad_change, rtol=1e-6
+        )
+        scale = optax.tree.get(state, "first_step_scale")
+        assert float(jnp.max(jnp.abs(scale))) == 0.0
+
+    def test_lbfgs_steps_with_the_whole_memory(self, problem):
+        """The first direction is ``-H g`` with ``H`` from every pair."""
+        A = jnp.diag(jnp.linspace(1.0, 20.0, DIM))
+        points = jr.normal(jr.key(2), (K, DIM))
+        losses = 0.5 * jnp.sum((points @ A) * points, axis=1)
+        x = points[jnp.argmin(losses)]
+        nan = jnp.full(DIM, jnp.nan)
+        bundle = _bundle(
+            x=x,
+            f=jnp.min(losses),
+            g_best=A @ x,
+            archive_x=points,
+            archive_f=losses,
+            archive_g=points @ A,
+            last_step=nan,
+            last_grad_change=nan,
+        )
+        _, state = _write(problem, "lbfgs", bundle)
+        memory = optax.scale_by_lbfgs(state[0].weights_memory.shape[0])
+        got, _ = memory.update(A @ x, state[0], x)
+        clean = sanitize_warm_bundle(bundle, S0)
+        H, _ = warm_inverse_hessian(clean, DIM, "bfgs")
+        np.testing.assert_allclose(got, H @ (A @ x), rtol=1e-2, atol=1e-3)
 
     def test_lbfgs_takes_a_first_step_without_a_pair(self, problem):
         nan = jnp.full(DIM, jnp.nan)
         _, state = _write(
             problem,
             "lbfgs",
-            _bundle(last_step=nan, last_grad_change=nan),
+            _no_gradients(last_step=nan, last_grad_change=nan),
         )
         assert int(state[0].count) == 0
         np.testing.assert_allclose(
@@ -634,12 +681,55 @@ class TestQuasiNewtonWriters:
             float(state.radius), 0.2 * np.sqrt(DIM), rtol=1e-6
         )
 
-    def test_ipopt_holds_the_pair(self, problem):
+    @pytest.mark.parametrize("name", ["bfgs", "dfp"])
+    def test_the_archive_brings_the_inverse_hessian_closer(self, name):
+        """More pairs of a quadratic give a better inverse Hessian."""
+        A = jnp.diag(jnp.linspace(1.0, 20.0, DIM))
+        points = jr.normal(jr.key(2), (K, DIM))
+        step = jnp.full(DIM, 0.1)
+        fields = {
+            "archive_x": points,
+            "archive_f": 0.5 * jnp.sum((points @ A) * points, axis=1),
+            "last_step": step,
+            "last_grad_change": A @ step,
+        }
+        error = {}
+        for label, grads in (
+            ("one pair", jnp.full((K, DIM), jnp.nan)),
+            ("archive", points @ A),
+        ):
+            bundle = _bundle(archive_g=grads, **fields)
+            H, _ = warm_inverse_hessian(
+                sanitize_warm_bundle(bundle, S0), DIM, name
+            )
+            # The affine-invariant distance to the inverse of A: zero when
+            # they are equal, and every direction counts the same.
+            root = jnp.sqrt(A)
+            ratios = jnp.linalg.eigvalsh(root @ H @ root)
+            error[label] = float(jnp.linalg.norm(jnp.log(ratios)))
+        assert error["archive"] < error["one pair"]
+
+    def test_ipopt_holds_the_pairs(self, problem):
         _, state = _write(problem, "ipopt", path="update_class")
         bundle = _bundle()
-        assert int(state.k) == 1 and bool(state.have_last)
-        np.testing.assert_allclose(state.Sm[0], bundle.last_step, rtol=1e-6)
+        rows = state.Sm.shape[0]
+        clean = sanitize_warm_bundle(bundle, S0)
+        s, y, count = warm_secant_pairs(clean, rows)
+        assert int(state.k) == int(count) == min(rows, K)
+        assert bool(state.have_last)
+        np.testing.assert_allclose(state.Sm, s, rtol=1e-6)
+        np.testing.assert_allclose(state.Ym, y, rtol=1e-6)
+        np.testing.assert_allclose(
+            state.Sm[int(state.k) - 1], bundle.last_step, rtol=1e-6
+        )
         np.testing.assert_allclose(state.last_x, bundle.x, rtol=1e-6)
+
+    def test_ipopt_holds_the_own_pair_without_archive_gradients(self, problem):
+        _, state = _write(
+            problem, "ipopt", _no_gradients(), path="update_class"
+        )
+        assert int(state.k) == 1
+        np.testing.assert_allclose(state.Sm[0], _bundle().last_step, rtol=1e-6)
 
     def test_ipopt_unchanged_without_a_gradient(self, problem):
         before, after = _write(
@@ -651,7 +741,242 @@ class TestQuasiNewtonWriters:
         _assert_equal(before, after, "ipopt")
 
 
+def _first_trial(problem, name, bundle):
+    """The step to the second point a written solver evaluates."""
+    update_class, _ = _built(problem, name)
+    _, state = _write(problem, name, bundle, path="update_class")
+    params = jnp.broadcast_to(bundle.x, (1, DIM))
+    state = eqx.tree_at(
+        lambda st: (st.y, st.solver_state.y_eval), state, (bundle.x, bundle.x)
+    )
+    (_, state, _), _ = update_class.step_fn((params, state, jr.key(2)), {})
+    return state.solver_state.y_eval - bundle.x
+
+
+class TestFirstLength:
+    """The first length a line search tries, from sigma (ADR 0017)."""
+
+    @pytest.mark.parametrize("sigma", [0.01, 0.2])
+    def test_nonlinearcg_steps_sigma(self, problem, sigma):
+        bundle = _bundle(sigma=jnp.asarray(sigma))
+        step = _first_trial(problem, "nonlinearcg", bundle)
+        np.testing.assert_allclose(
+            float(jnp.sqrt(jnp.mean(step**2))), sigma, rtol=1e-5
+        )
+        assert float(jnp.dot(step, bundle.g_best)) < 0.0
+
+    @pytest.mark.parametrize("name", ["bfgs", "dfp"])
+    def test_a_quasi_newton_step_is_at_most_sigma(self, problem, name):
+        # On the sphere the whole quasi-Newton step has RMS length 0.2.
+        short = _first_trial(problem, name, _bundle(sigma=jnp.asarray(0.01)))
+        np.testing.assert_allclose(
+            float(jnp.sqrt(jnp.mean(short**2))), 0.01, rtol=1e-4
+        )
+        whole = _first_trial(problem, name, _bundle(sigma=jnp.asarray(5.0)))
+        np.testing.assert_allclose(
+            float(jnp.sqrt(jnp.mean(whole**2))), 0.2, rtol=1e-4
+        )
+
+    @pytest.mark.parametrize("name", ["bfgs", "dfp", "nonlinearcg"])
+    @pytest.mark.parametrize(
+        "absent",
+        [
+            {"sigma": jnp.asarray(0.0)},
+            {"g_best": jnp.full(DIM, jnp.nan)},
+            {"moves_iterate": jnp.asarray(False)},
+        ],
+    )
+    def test_the_solvers_own_length_without_a_slot(
+        self, problem, name, absent
+    ):
+        before, after = _write(
+            problem, name, _bundle(**absent), path="update_class"
+        )
+        _assert_equal(
+            before.solver_state.search_state,
+            after.solver_state.search_state,
+            name,
+        )
+
+    @pytest.mark.parametrize("name", ["bfgs", "dfp", "nonlinearcg"])
+    def test_a_search_in_progress_keeps_its_length(self, problem, name):
+        for path, write, state in _states(problem, name):
+            if path != "update_class":
+                continue
+            state = eqx.tree_at(
+                lambda st: st.solver_state.first_step, state, jnp.array(False)
+            )
+            after = write(
+                _bundle(sigma=jnp.asarray(0.01)), state, jr.key(4), S0
+            )
+            _assert_equal(
+                state.solver_state.search_state,
+                after.solver_state.search_state,
+                name,
+            )
+
+
+class TestConjugateDirection:
+    """The previous direction of ``nonlinearcg`` (ADR 0017)."""
+
+    def test_the_first_step_is_conjugate_to_the_last(self, problem):
+        # Along the pair, a conjugate direction does not change the slope:
+        # d'y = 0. The step went past the best point, so that g'y > 0:
+        # Polak-Ribiere restarts along -g otherwise.
+        # The step is not parallel to the gradient, or nothing is left.
+        s = -jnp.linspace(0.02, 0.2, DIM)
+        y = s * jnp.linspace(3.0, 1.0, DIM)
+        bundle = _bundle(last_step=s, last_grad_change=y)
+        step = _first_trial(problem, "nonlinearcg", bundle)
+        cosine = jnp.dot(step, y) / jnp.linalg.norm(step) / jnp.linalg.norm(y)
+        assert abs(float(cosine)) < 1e-5
+        assert float(jnp.dot(step, bundle.g_best)) < 0.0
+
+    def test_it_restores_the_direction_after_an_exact_line_search(self):
+        A = jnp.diag(jnp.linspace(1.0, 20.0, DIM))
+        x0 = jnp.linspace(-1.0, 1.0, DIM)
+        g0 = A @ x0
+        s = -g0 * jnp.dot(g0, g0) / jnp.dot(g0, A @ g0)
+        write = build_warm_write_fn("nonlinearcg", "gradient")
+        update_class, _ = _built(sphere_problem(DIM), "nonlinearcg")
+        state = update_class.init_fn(jnp.zeros((1, DIM)), jr.key(0))
+        bundle = _bundle(
+            x=x0 + s, g_best=A @ (x0 + s), last_step=s, last_grad_change=A @ s
+        )
+        got = write(bundle, state, jr.key(1), S0).solver_state.descent_state
+        np.testing.assert_allclose(got.y_diff, -g0, rtol=1e-4)
+        np.testing.assert_allclose(got.grad, g0, rtol=1e-4)
+
+    @pytest.mark.parametrize(
+        "absent",
+        [
+            {"last_step": jnp.full(DIM, jnp.nan)},
+            {"g_best": jnp.full(DIM, jnp.nan)},
+            {"moves_iterate": jnp.asarray(False)},
+        ],
+    )
+    def test_no_direction_without_a_slot(self, problem, absent):
+        before, after = _write(
+            problem, "nonlinearcg", _bundle(**absent), path="update_class"
+        )
+        _assert_equal(
+            before.solver_state.descent_state,
+            after.solver_state.descent_state,
+            "nonlinearcg",
+        )
+
+
+class TestUnreadFields:
+    """Fields a ``warm`` switch leaves alone, and why it can (ADR 0017).
+
+    Each is recomputed before the receiver's next proposal, or never read
+    by it. The test writes a wrong value there and compares proposals.
+    """
+
+    @pytest.mark.parametrize(
+        ("name", "where"),
+        [
+            ("bfgs", lambda st: st.solver_state.f_info.grad),
+            ("dfp", lambda st: st.solver_state.f_info.grad),
+            ("nonlinearcg", lambda st: st.solver_state.f_info.grad),
+            ("trustconstr", lambda st: st.ga),
+            ("ipopt", lambda st: st.ga),
+        ],
+    )
+    def test_a_stored_gradient_changes_no_proposal(self, problem, name, where):
+        update_class, _ = _built(problem, name)
+        _, state = _write(problem, name, path="update_class")
+        wrong = eqx.tree_at(where, state, jnp.linspace(-3.0, 4.0, DIM))
+        self._same_proposals(update_class, state, wrong)
+
+    @pytest.mark.parametrize(
+        ("name", "field"),
+        [
+            # ``wa`` holds S, Y and theta.
+            ("lbfgsb", "wa"),
+            ("lbfgsb", "g_last"),
+            ("slsqp", "buffer"),
+            ("slsqp", "g_last"),
+        ],
+    )
+    def test_a_scipy_workspace_changes_no_proposal(self, problem, name, field):
+        update_class, _ = _built(problem, name)
+        _, state = _write(problem, name, path="update_class")
+        layout = (
+            _slsqp_layout(DIM)
+            if name == "slsqp"
+            else next(
+                layout
+                for m in range(1, 50)
+                if (layout := _lbfgsb_layout(DIM, m)).size == state.packed.size
+            )
+        )
+        fields = layout.unpack(np.asarray(state.packed).reshape(-1))
+        fields[field] = np.full_like(fields[field], 0.7)
+        packed = layout.pack(fields).reshape(state.packed.shape)
+        wrong = eqx.tree_at(lambda st: st.packed, state, jnp.asarray(packed))
+        self._same_proposals(update_class, state, wrong)
+
+    @staticmethod
+    def _same_proposals(update_class, state, wrong, steps=4):
+        def run(state):
+            params, key = jnp.full((1, DIM), 0.3), jr.key(2)
+            seen = []
+            for _ in range(steps):
+                (params, state, key), history = update_class.step_fn(
+                    (params, state, key), {}
+                )
+                seen.append(np.asarray(history.params))
+            return np.stack(seen)
+
+        a, b = run(state), run(wrong)
+        assert len(np.unique(a[:, 0], axis=0)) > 1
+        np.testing.assert_array_equal(a, b)
+
+    @pytest.mark.parametrize("name", ["simplega", "diffusionevolution"])
+    def test_a_told_population_replaces_the_stored_one(self, problem, name):
+        """These two are told a population before they first propose."""
+        _, parts = _built(problem, name)
+        assert not parts.own_ask
+        _, state = _write(problem, name)
+        rows, losses, _ = warm_population(
+            _bundle(), state.population.shape[0], jr.key(5), S0
+        )
+        told = parts.tell_fn(state, rows, losses, jr.key(6))
+        other = state.replace(
+            population=jnp.full_like(state.population, 7.0),
+            fitness=jnp.zeros_like(state.fitness),
+        )
+        other = parts.tell_fn(other, rows, losses, jr.key(6))
+        _assert_equal(told, other, name)
+
+
 class TestPopulationWriters:
+    @pytest.mark.parametrize("name", ["mr15ga", "samrga", "gesmrga"])
+    def test_parents_are_archive_rows_with_their_own_loss(self, problem, name):
+        bundle = _bundle()
+        points = jnp.concatenate([bundle.x[None], bundle.archive_x])
+        losses = jnp.append(bundle.f, bundle.archive_f)
+        order = jnp.argsort(losses)
+        for path, write, state in _states(problem, name):
+            got = write(bundle, state, jr.key(5), S0)
+            popsize = got.population.shape[0]
+            n = min(popsize, K + 1)
+            np.testing.assert_allclose(
+                got.population[:n], points[order][:n], err_msg=path
+            )
+            np.testing.assert_allclose(got.fitness[:n], losses[order][:n])
+            # Copies of x fill the rest, as an empty archive does for all.
+            empty = write(_bundle(k=0), state, jr.key(5), S0)
+            np.testing.assert_allclose(
+                got.population[n:], empty.population[n:]
+            )
+            np.testing.assert_allclose(
+                empty.population, jnp.broadcast_to(bundle.x, (popsize, DIM))
+            )
+            np.testing.assert_allclose(empty.fitness, float(bundle.f))
+            np.testing.assert_allclose(got.std, empty.std)
+
     def test_population_is_distinct_archive_rows_best_first(self):
         bundle = _bundle()
         # A duplicate of row 0 and of x must not take a second slot.
