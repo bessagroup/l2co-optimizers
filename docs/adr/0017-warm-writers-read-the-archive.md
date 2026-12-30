@@ -93,10 +93,15 @@ wrong value into each and gets the same proposals.
 ## Consequences
 
 - The archive needs at least two rows with a gradient. Its number of
-  rows `K` is the largest population size in the menu (l2co's
-  `warm_archive_size`). In a menu of only gradient optimizers `K` is 1,
-  so the single pair of ADR 0016 is still all they get. A change of `K`
-  is a separate decision in l2co.
+  rows `K` is the largest population size in the menu, and at least 10
+  (l2co's `warm_archive_size`, l2co ADR 0031). Before 2026-12-30 there
+  was no minimum: a menu of only gradient optimizers had `K = 1`, and
+  the single pair of ADR 0016 was all they got.
+- `ipopt` stores `Y` in units of its objective scale `df`, which each
+  run fixes at its own starting point. The `Y` of a sender and of its
+  receiver therefore differ by the ratio of their `df`. The direction
+  does not depend on `df`. Divide `Y` by `df` before you compare two
+  states (l2co ADR 0031 has the measurement).
 - One switch into `bfgs`, `dfp` or `trustconstr` costs up to `K` rank-two
   updates, `O(K d^2)` to `O(K d^3)`, once.
 
